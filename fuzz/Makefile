@@ -12,7 +12,7 @@ OUT := $(PROJECT_ROOT)/bin/fuzz
 CORPUS := $(PROJECT_ROOT)/corpus
 SEEDS := seeds
 
-TARGETS := proxy_v2_build file_conf stream_conn stream_sniff
+TARGETS := proxy_v2_build proxy_v2_parse file_conf stream_conn stream_sniff
 BINS := $(addprefix $(OUT)/fuzz_,$(TARGETS))
 
 PROJECT_SRCS := $(filter-out $(SRC_DIR)/tinyproxy.c,$(wildcard $(SRC_DIR)/*.c))
@@ -30,6 +30,14 @@ all: $(BINS)
 
 $(OUT):
 	mkdir -p $(OUT)
+
+# The v2 parser has no libevent dependencies. Keep this target self-contained.
+$(OUT)/fuzz_proxy_v2_parse: fuzz_proxy_v2_parse.c $(SRC_DIR)/proxy_proto_v2.c | $(OUT)
+	$(CC) $(CFLAGS) $(FUZZ_CFLAGS) $(CPPFLAGS) \
+		-I$(SRC_DIR) \
+		$^ \
+		-o $@ \
+		$(LDFLAGS) $(FUZZ_LDFLAGS) $(LDLIBS)
 
 $(OUT)/fuzz_%: fuzz_%.c $(PROJECT_SRCS) | $(OUT)
 	$(CC) $(CFLAGS) $(FUZZ_CFLAGS) $(CPPFLAGS) \

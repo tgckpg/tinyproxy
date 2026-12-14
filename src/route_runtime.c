@@ -17,6 +17,10 @@ int validate_route(const struct route *r)
 		);
 		return -EINVAL;
 	}
+	if (r->opts.accept_proxy_v2 && r->listen.proto != PROTO_TCP) {
+		LOG_ERROR("accept_proxy_v2 requires a TCP listener", "line", _LOGV(r->line_no));
+		return -EINVAL;
+	}
 
 	if (endpoint_is_stream(&r->listen)) {
 		if (endpoint_is_stream(&r->upstream) ||

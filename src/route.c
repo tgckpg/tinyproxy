@@ -49,6 +49,9 @@ void route_options_str(const struct route_options *opts, char *buf, size_t bufle
 	if(opts->proxy_v2) {
 		ADD_BOOL("proxy_v2", opts->proxy_v2);
 	}
+	if(opts->accept_proxy_v2) {
+		ADD_BOOL("accept_proxy_v2", opts->accept_proxy_v2);
+	}
 	if(opts->idle_timeout_sec != ROUTE_DEFAULT_IDLE_TIMEOUT_SEC) {
 		ADD_INT("idle_timeout", opts->idle_timeout_sec);
 	}

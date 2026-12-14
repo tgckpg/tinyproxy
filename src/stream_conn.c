@@ -317,6 +317,9 @@ void stream_upstream_event_cb(struct bufferevent *bev, short events, void *arg)
 		start_conn_idle_timer(conn);
 
 		bufferevent_enable(conn->client, EV_READ | EV_WRITE);
+		/* A complete PROXY header may have arrived with application data. */
+		if (evbuffer_get_length(bufferevent_get_input(conn->client)) > 0)
+			pipe_client_read_cb(conn->client, conn);
 		return;
 	}
 
@@ -472,48 +475,27 @@ static void tune_stream_bev(struct bufferevent *bev)
 	bufferevent_set_max_single_write(bev, STREAM_IO_CHUNK_SIZE);
 }
 
-void worker_adopt_client_fd(struct worker *w, struct worker_stream_client_msg *ac) {
-	conn_t *conn = calloc(1, sizeof(*conn));
-	if (conn == NULL) {
-		evutil_closesocket(ac->fd);
-		return;
-	}
+static void start_conn_after_proxy(conn_t *conn) {
+	const struct route *r = conn->route;
+	evutil_socket_t client_fd = bufferevent_getfd(conn->client);
 
-	const struct route *r = ac->route;
-
-	conn->activity_seq = 1;
-	conn->idle_check_seq = 1;
-
-	conn->owner = w;
-	conn->route = r;
-
-	conn->peer_addr = ac->peer_addr;
-	conn->peer_addr_len = ac->peer_addr_len;
-
-	conn->client = bufferevent_socket_new(w->base, ac->fd, BEV_OPT_CLOSE_ON_FREE);
-	if (conn->client == NULL) {
-		free(conn);
-		evutil_closesocket(ac->fd);
-		return;
-	}
-
-	if (ac->route->upstream.kind == ENDPOINT_BUILTIN) {
+	if (r->upstream.kind == ENDPOINT_BUILTIN) {
 		start_stream_builtin(conn);
 		return;
 	}
 
-	if (ac->route->upstream.kind == ENDPOINT_FILE) {
+	if (r->upstream.kind == ENDPOINT_FILE) {
 		start_stream_file(conn);
 		return;
 	}
 
-	conn->upstream = bufferevent_socket_new(w->base, -1, BEV_OPT_CLOSE_ON_FREE);
+	conn->upstream = bufferevent_socket_new(conn->owner->base, -1, BEV_OPT_CLOSE_ON_FREE);
 	if (conn->upstream == NULL) {
 		free_conn(conn);
 		return;
 	}
 
-	int rc = set_socket_keepalive(ac->fd, r);
+	int rc = set_socket_keepalive(client_fd, r);
 	if (rc < 0) {
 		LOG_WARN("failed to enable client TCP keepalive",
 			"err", _LOGV(strerror(-rc))
@@ -564,26 +546,32 @@ void worker_adopt_client_fd(struct worker *w, struct worker_stream_client_msg *a
 	}
 
 	if (r->opts.proxy_v2) {
-		struct sockaddr_in local_addr;
+		struct sockaddr_storage local_addr;
 		socklen_t local_len = sizeof(local_addr);
 
 		memset(&local_addr, 0, sizeof(local_addr));
 
-		if (getsockname(ac->fd, (struct sockaddr *)&local_addr, &local_len) < 0) {
+		if (!conn->original_dst_len &&
+		    getsockname(client_fd, (struct sockaddr *)&local_addr, &local_len) < 0) {
 			perror("getsockname");
 			free_conn(conn);
 			return;
 		}
 
-		if (ac->peer_addr_len <= 0) {
+		if (conn->original_dst_len) {
+			local_addr = conn->original_dst;
+			local_len = conn->original_dst_len;
+		}
+
+		if (conn->peer_addr_len <= 0) {
 			LOG_ERROR("invalid client address");
 			free_conn(conn);
 			return;
 		}
 
-		if (ac->peer_addr.ss_family != AF_INET ||
-			local_addr.sin_family != AF_INET) {
-			LOG_ERROR("PROXY v2 currently only supports IPv4 TCP");
+		if (conn->peer_addr.ss_family != local_addr.ss_family ||
+		    (local_addr.ss_family != AF_INET && local_addr.ss_family != AF_INET6)) {
+			LOG_ERROR("PROXY v2 requires matching IPv4 or IPv6 endpoints");
 			free_conn(conn);
 			return;
 		}
@@ -594,8 +582,8 @@ void worker_adopt_client_fd(struct worker *w, struct worker_stream_client_msg *a
 		int rc = proxy_v2_build(
 			hdr,
 			sizeof(hdr),
-			(const struct sockaddr *)&ac->peer_addr,
-			ac->peer_addr_len,
+			(const struct sockaddr *)&conn->peer_addr,
+			conn->peer_addr_len,
 			(const struct sockaddr *)&local_addr,
 			local_len,
 			SOCK_STREAM,
@@ -621,6 +609,67 @@ void worker_adopt_client_fd(struct worker *w, struct worker_stream_client_msg *a
 	 * Client reads are enabled only after BEV_EVENT_CONNECTED.
 	 */
 	bufferevent_enable(conn->upstream, EV_READ | EV_WRITE);
+}
+
+static void proxy_v2_client_read_cb(struct bufferevent *bev, void *arg)
+{
+	conn_t *conn = arg;
+	struct evbuffer *input = bufferevent_get_input(bev);
+	size_t available = evbuffer_get_length(input);
+	const unsigned char *data = evbuffer_pullup(input, available);
+	struct sockaddr_storage src, dst;
+	socklen_t src_len = 0, dst_len = 0;
+	size_t header_len = 0;
+	bool has_addresses = false;
+	int rc = proxy_v2_parse_tcp(data, available, &src, &src_len,
+		&dst, &dst_len, &header_len, &has_addresses);
+	if (rc == -EAGAIN)
+		return;
+	if (rc != 0) {
+		LOG_WARN("invalid incoming PROXY v2 header", "listen", _LOGV_ENDPOINT(&conn->route->listen));
+		free_conn(conn);
+		return;
+	}
+	if (has_addresses) {
+		conn->peer_addr = src;
+		conn->peer_addr_len = src_len;
+		conn->original_dst = dst;
+		conn->original_dst_len = dst_len;
+	}
+	evbuffer_drain(input, header_len);
+	bufferevent_disable(bev, EV_READ);
+	bufferevent_set_timeouts(bev, NULL, NULL);
+	start_conn_after_proxy(conn);
+}
+
+void worker_adopt_client_fd(struct worker *w, struct worker_stream_client_msg *ac) {
+	conn_t *conn = calloc(1, sizeof(*conn));
+	if (conn == NULL) {
+		evutil_closesocket(ac->fd);
+		return;
+	}
+	conn->activity_seq = 1;
+	conn->idle_check_seq = 1;
+	conn->owner = w;
+	conn->route = ac->route;
+	conn->peer_addr = ac->peer_addr;
+	conn->peer_addr_len = ac->peer_addr_len;
+	conn->client = bufferevent_socket_new(w->base, ac->fd, BEV_OPT_CLOSE_ON_FREE);
+	if (!conn->client) {
+		free(conn);
+		evutil_closesocket(ac->fd);
+		return;
+	}
+	if (ac->route->opts.accept_proxy_v2) {
+		struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
+		bufferevent_setwatermark(conn->client, EV_READ, 0, PROXY_V2_MAX_HEADER);
+		bufferevent_setcb(conn->client, proxy_v2_client_read_cb, NULL,
+			stream_client_event_cb, conn);
+		bufferevent_set_timeouts(conn->client, &timeout, NULL);
+		bufferevent_enable(conn->client, EV_READ);
+		return;
+	}
+	start_conn_after_proxy(conn);
 }
 
 int dispatch_client_fd(struct worker *w,

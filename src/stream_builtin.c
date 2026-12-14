@@ -40,22 +40,16 @@ static void builtin_close_after_write_cb(struct bufferevent *bev, void *arg)
 static const char *stream_client_addr_string(conn_t *conn, char *buf, size_t buf_len)
 {
 	struct sockaddr_storage ss;
-	socklen_t len = sizeof(ss);
-	evutil_socket_t fd;
 	int port = 0;
 
 	if (conn == NULL || conn->client == NULL || buf == NULL || buf_len == 0) {
 		return NULL;
 	}
 
-	fd = bufferevent_getfd(conn->client);
-	if (fd < 0) {
+	if (conn->peer_addr_len == 0) {
 		return NULL;
 	}
-
-	if (getpeername(fd, (struct sockaddr *)&ss, &len) < 0) {
-		return NULL;
-	}
+	ss = conn->peer_addr;
 
 	if (ss.ss_family == AF_INET) {
 		struct sockaddr_in *sin = (struct sockaddr_in *)&ss;

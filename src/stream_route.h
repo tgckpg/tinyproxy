@@ -29,6 +29,8 @@ typedef struct conn_s {
 
 	struct sockaddr_storage peer_addr;
 	socklen_t peer_addr_len;
+	struct sockaddr_storage original_dst;
+	socklen_t original_dst_len;
 
 	struct stream_sniff sniff;
 

@@ -309,6 +309,7 @@ static int parse_route_options(char *s, struct route_options *opts)
 		}
 
 		PARSE_BOOL_OPT("proxy_v2", proxy_v2);
+		PARSE_BOOL_OPT("accept_proxy_v2", accept_proxy_v2);
 		PARSE_BOOL_OPT("keep_alive", keep_alive);
 		PARSE_BOOL_OPT("sni_sniff", sni_sniff);
 
@@ -333,6 +334,7 @@ next_option:
 static inline void route_options_set_defaults(struct route_options *opts)
 {
 	opts->proxy_v2 = false;
+	opts->accept_proxy_v2 = false;
 	opts->keep_alive = false;
 	opts->idle_timeout_sec = ROUTE_DEFAULT_IDLE_TIMEOUT_SEC;
 	opts->connect_timeout_sec = ROUTE_DEFAULT_CONNECT_TIMEOUT_SEC;

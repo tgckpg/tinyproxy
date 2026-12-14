@@ -19,8 +19,18 @@ listen <listen-proto> <listen-endpoint> <backend-proto> <backend-endpoint> [opti
 # OPTIONS
 
 proxy_v2
-	Enable proxy v2 for upstream.
+	Send PROXY protocol v2 to the upstream (TCP or UDP). For TCP routes
+	with accept_proxy_v2, forward the original source and destination.
 	Default: false
+
+accept_proxy_v2
+	Require a PROXY protocol v2 header from the incoming TCP connection.
+	The header is removed before forwarding data. IPv4 and IPv6 TCP
+	addresses, the LOCAL command, the UNSPEC family, and extra TLVs are accepted.
+	Only enable this on listeners reachable by trusted senders: the header
+	is unauthenticated and can claim any client address. Keep the listener
+	behind a firewall or bind it to a private interface. Direct clients
+	without a header are rejected. Default: false.
 
 sni_sniff
 	Enable passive SNI sniffing for TLS traffic.
@@ -95,7 +105,7 @@ file /path/to/file
 
 ## Builtin
 
-builtin clientaddr
+builtin client_addr
 	Returns the observed client address as plain text, then closes.
 
 	Example response: 127.0.0.1:54321
@@ -132,6 +142,9 @@ Forward HTTPS:
 
 	Upstream accepts proxy protocol v2
 	- listen tcp 0.0.0.0:443 tcp 10.0.1.10:443 proxy_v2
+
+	Trusted load balancer sends proxy v2, upstream also accepts it
+	- listen tcp 127.0.0.1:443 tcp 10.0.1.10:443 accept_proxy_v2,proxy_v2
 
 Redirect UDP:
 

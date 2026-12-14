@@ -32,6 +32,16 @@ docker run --rm ghcr.io/tgckpg/tinyproxy:v0.2.8-debian-slim \
   -L "tcp :443 tcp 10.0.1.1:443 proxy_v2,keep_alive"
 ```
 
+To receive PROXY protocol v2 from a trusted TCP load balancer and preserve
+its client IP when forwarding to another v2-aware server:
+
+```sh
+tinyproxy -L "tcp 127.0.0.1:443 tcp 10.0.1.1:443 accept_proxy_v2,proxy_v2"
+```
+
+`accept_proxy_v2` requires a v2 header on every connection. Limit access to
+this listener to trusted senders; a PROXY header can claim any source IP.
+
 Minecraft Bedrock public-to-LAN proxy
 
 Makes a remote Minecraft Bedrock server appear as a LAN server.

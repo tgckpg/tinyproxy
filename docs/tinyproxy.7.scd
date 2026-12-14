@@ -47,6 +47,13 @@ This is useful when the upstream server needs to know the original client addres
 
 For TCP routes, tinyproxy writes one Proxy Protocol v2 header before forwarding the client stream.
 
+With `accept_proxy_v2`, the TCP listener first requires and consumes an incoming
+v2 header. The received client and destination addresses are used for logging,
+`builtin client_addr`, and any new upstream `proxy_v2` header. Remaining client
+bytes are forwarded unchanged. Configure `accept_proxy_v2,proxy_v2` to relay
+the connection information across two proxy hops. Restrict the incoming
+listener to trusted senders because PROXY headers are not authenticated.
+
 The upstream must understand Proxy Protocol v2. If it does not, the upstream will see binary header bytes before the application payload and will likely fail.
 
 ## UDP Proxy Protocol v2

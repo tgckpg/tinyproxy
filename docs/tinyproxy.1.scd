@@ -77,6 +77,10 @@ Enable PROXY protocol v2 and keep-alive:
 
 	listen tcp 0.0.0.0:443 tcp 10.0.1.1:443 proxy_v2 keep_alive
 
+Accept v2 from a trusted load balancer and send v2 upstream:
+
+	listen tcp 127.0.0.1:443 tcp 10.0.1.1:443 accept_proxy_v2,proxy_v2
+
 Forward UDP traffic:
 
 	listen udp 0.0.0.0:5353 udp 10.0.1.1:53
