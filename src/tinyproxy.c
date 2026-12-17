@@ -49,6 +49,18 @@ static void prevent_socket_write_from_killing_process(void)
 #endif
 }
 
+static int load_route_key(struct secure_config *config, const char *option, unsigned int line)
+{
+	char detail[160];
+	int rc = secure_load_key(config, detail, sizeof(detail));
+	if (rc) {
+		LOG_ERROR("cannot load secure route key", "line", _LOGV(line),
+			"option", _LOGV(option), "path", _LOGV(config->key_path),
+			"err", _LOGV(detail[0] ? detail : strerror(-rc)));
+	}
+	return rc;
+}
+
 int main(int argc, char **argv)
 {
 	prevent_socket_write_from_killing_process();
@@ -197,9 +209,8 @@ int main(int argc, char **argv)
 			}
 
 			struct route *r = &routes[route_count];
-			r->line_no = (unsigned int)i + 1;
-
 			rc = parse_route_line(line, r);
+			r->line_no = (unsigned int)i + 1;
 			free(line);
 
 			if (rc != 0) {
@@ -225,6 +236,13 @@ int main(int argc, char **argv)
 	if (route_count == 0) {
 		LOG_ERROR("config has no routes", "path", _LOGV(conf_path));
 		goto out;
+	}
+
+	for (size_t i = 0; i < route_count; ++i) {
+		struct route_options *opts = &routes[i].opts;
+		if (load_route_key(&opts->secure, "secure", routes[i].line_no) ||
+		    load_route_key(&opts->accept_secure, "accept_secure", routes[i].line_no))
+			goto out;
 	}
 
 	route_ctxs = calloc(route_count, sizeof(*route_ctxs));
@@ -336,6 +354,10 @@ out:
 		event_base_free(base);
 	}
 
+	for (size_t i = 0; i < route_count; ++i) {
+		secure_clear_key(&routes[i].opts.secure);
+		secure_clear_key(&routes[i].opts.accept_secure);
+	}
 	free(routes);
 	free(inline_routes);
 	klog_free();

@@ -9,6 +9,7 @@ RUN apt-get update \
 		build-essential \
 		ca-certificates \
 		pkg-config \
+		libsodium-dev \
 		file \
 	&& rm -rf /var/lib/apt/lists/*
 
@@ -34,6 +35,10 @@ RUN mkdir -p /build/libevent \
 		VERSION=${BUILD_VER}
 
 FROM debian:trixie-slim AS runtime
+
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends libsodium23 \
+	&& rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /build/bin/tinyproxy /usr/local/bin/tinyproxy
 

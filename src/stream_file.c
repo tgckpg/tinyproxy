@@ -10,76 +10,40 @@
 
 #define FILE_CHUNK_SIZE 4096
 
-struct file_conn {
-	conn_t *conn;
-	FILE *fp;
-};
-
-static void file_done(struct file_conn *fc)
-{
-	if (fc == NULL) {
-		return;
-	}
-
-	if (fc->fp != NULL) {
-		fclose(fc->fp);
-		fc->fp = NULL;
-	}
-
-	free_conn(fc->conn);
-	free(fc);
-}
-
-static void file_event_cb(struct bufferevent *bev, short events, void *arg)
-{
-	struct file_conn *fc = arg;
-
-	(void)bev;
-	(void)events;
-
-	file_done(fc);
-}
-
 static void file_write_cb(struct bufferevent *bev, void *arg)
 {
-	struct file_conn *fc = arg;
+	conn_t *conn = arg;
 	struct evbuffer *out = bufferevent_get_output(bev);
-	char buf[FILE_CHUNK_SIZE];
+	unsigned char buf[FILE_CHUNK_SIZE];
 
-	while (evbuffer_get_length(out) < STREAM_READ_HIGH_WATER) {
-		size_t n = fread(buf, 1, sizeof(buf), fc->fp);
-
+	while (conn->reply_file && evbuffer_get_length(out) < STREAM_READ_HIGH_WATER) {
+		size_t n = fread(buf, 1, sizeof(buf), conn->reply_file);
 		if (n > 0) {
-			if (bufferevent_write(bev, buf, n) < 0) {
-				file_done(fc);
+			if (secure_write(conn->client_secure, out, buf, n) < 0) {
+				free_conn(conn);
 				return;
 			}
-
 			continue;
 		}
-
-		if (ferror(fc->fp)) {
-			file_done(fc);
+		if (ferror(conn->reply_file) || secure_finish(conn->client_secure, out)) {
+			free_conn(conn);
 			return;
 		}
+		fclose(conn->reply_file);
+		conn->reply_file = NULL;
+	}
 
-		/*
-		 * EOF. If nothing is queued anymore, close now.
-		 * Otherwise keep the write callback installed so we close
-		 * after libevent drains the remaining output.
-		 */
-		if (evbuffer_get_length(out) == 0) {
-			file_done(fc);
-		}
-
-		return;
+	if (!conn->reply_file && !evbuffer_get_length(out)) {
+		if (conn->client_secure)
+			finish_local_response(conn);
+		else
+			free_conn(conn);
 	}
 }
 
 int start_stream_file(conn_t *conn)
 {
 	const struct route *r;
-	struct file_conn *fc;
 	FILE *fp;
 
 	if (conn == NULL || conn->route == NULL) {
@@ -106,23 +70,13 @@ int start_stream_file(conn_t *conn)
 		conn->upstream = NULL;
 	}
 
-	fc = calloc(1, sizeof(*fc));
-	if (fc == NULL) {
-		fclose(fp);
-		free_conn(conn);
-		return -ENOMEM;
-	}
-
-	fc->conn = conn;
-	fc->fp = fp;
-
+	conn->reply_file = fp;
+	conn->close_client_after_drain = conn->client_secure != NULL;
 	bufferevent_setwatermark(conn->client, EV_WRITE, 0, STREAM_READ_HIGH_WATER);
-	bufferevent_setcb(conn->client, NULL, file_write_cb, file_event_cb, fc);
-	bufferevent_enable(conn->client, EV_WRITE);
-
+	bufferevent_setcb(conn->client, conn->client_secure ? discard_client_read_cb : NULL,
+		file_write_cb, stream_client_event_cb, conn);
+	bufferevent_enable(conn->client, conn->client_secure ? EV_READ | EV_WRITE : EV_WRITE);
 	set_client_idle_timeout(conn, r);
-
-	file_write_cb(conn->client, fc);
-
+	file_write_cb(conn->client, conn);
 	return 0;
 }

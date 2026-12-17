@@ -298,6 +298,8 @@ static int parse_route_options(char *s, struct route_options *opts)
 				return -EINVAL;
 			}
 
+			PARSE_ENUM_OPT("secure", secure_parse, secure);
+			PARSE_ENUM_OPT("accept_secure", secure_parse, accept_secure);
 			PARSE_INT_OPT("idle_timeout", idle_timeout_sec);
 			PARSE_INT_OPT("connect_timeout", connect_timeout_sec);
 			PARSE_INT_OPT("bind_wait", bind_wait_sec);

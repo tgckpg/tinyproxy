@@ -46,6 +46,10 @@ void route_options_str(const struct route_options *opts, char *buf, size_t bufle
 #define ADD_INT(name, value) \
 	ADD_FMT("%s=%d", name, value)
 
+	if (opts->secure.cipher)
+		ADD_FMT("secure=%s", opts->secure.cipher->name);
+	if (opts->accept_secure.cipher)
+		ADD_FMT("accept_secure=%s", opts->accept_secure.cipher->name);
 	if(opts->proxy_v2) {
 		ADD_BOOL("proxy_v2", opts->proxy_v2);
 	}

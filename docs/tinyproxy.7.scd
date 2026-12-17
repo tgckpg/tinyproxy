@@ -15,6 +15,19 @@ TCP routes accept client connections and forward bytes to the configured upstrea
 
 Each accepted client connection creates one upstream connection.
 
+## Protected TCP links
+
+The optional `secure` and `accept_secure` settings enable the tinyproxy
+TPS v1 protocol between cooperating TCP peers. Both peers exchange random
+challenges and prove possession of a shared key. A separate key per direction
+protects ordered records using ChaCha20-Poly1305. The receiver verifies each
+record before forwarding bytes. An authenticated empty record ends each
+direction. The optional PROXY v2 header travels inside the protected stream.
+
+The link adds about one round trip for authentication and 18 bytes per
+record of up to 16384 payload bytes. An intermediary terminating a protected
+link sees the plaintext. The protocol has no forward secrecy.
+
 # UDP
 
 UDP routes listen for datagrams and forward them to the configured upstream.
@@ -52,7 +65,7 @@ v2 header. The received client and destination addresses are used for logging,
 `builtin client_addr`, and any new upstream `proxy_v2` header. Remaining client
 bytes are forwarded unchanged. Configure `accept_proxy_v2,proxy_v2` to relay
 the connection information across two proxy hops. Restrict the incoming
-listener to trusted senders because PROXY headers are not authenticated.
+listener to trusted senders. Without `accept_secure` the header is unauthenticated.
 
 The upstream must understand Proxy Protocol v2. If it does not, the upstream will see binary header bytes before the application payload and will likely fail.
 

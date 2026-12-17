@@ -19,10 +19,41 @@
 
 #define SOCKADDR_STRLEN 128
 
+static void setup_timeout_cb(evutil_socket_t fd, short events, void *arg)
+{
+	(void)fd;
+	(void)events;
+	secure_pipe_abort(arg);
+}
+
+/* Absolute deadline, including peers sending one byte at a time. */
+static int arm_setup_timer(conn_t *conn, int seconds)
+{
+	struct timeval tv = { .tv_sec = seconds };
+	conn->setup_timer = evtimer_new(conn->owner->base, setup_timeout_cb, conn);
+	if (!conn->setup_timer)
+		return -1;
+	return evtimer_add(conn->setup_timer, &tv);
+}
+
+static void cancel_setup_timer(conn_t *conn)
+{
+	if (conn->setup_timer) {
+		event_free(conn->setup_timer);
+		conn->setup_timer = NULL;
+	}
+}
+
 void free_conn(conn_t *conn) {
 	if (conn == NULL) {
 		return;
 	}
+
+	if (conn->reply_file)
+		fclose(conn->reply_file);
+	secure_free(conn->client_secure);
+	secure_free(conn->upstream_secure);
+	cancel_setup_timer(conn);
 
 	if (conn->idle_ev) {
 		event_free(conn->idle_ev);
@@ -99,6 +130,11 @@ static void conn_idle_timeout_cb(evutil_socket_t fd, short events, void *arg)
 	}
 
 	const struct route *r = conn->route;
+
+	if (conn->client_secure || conn->upstream_secure) {
+		secure_pipe_abort(conn);
+		return;
+	}
 
 	char peer_buf[SOCKADDR_STRLEN];
 
@@ -230,10 +266,34 @@ void finish_client_write(conn_t *conn)
 	bufferevent_set_timeouts(conn->client, &close_wait_timeout, NULL);
 }
 
+void discard_client_read_cb(struct bufferevent *bev, void *arg)
+{
+	struct evbuffer *input = bufferevent_get_input(bev);
+
+	conn_t *conn = arg;
+	if (conn->client_secure) {
+		if (secure_receive(conn->client_secure, input, bufferevent_get_output(bev))) {
+			secure_pipe_abort(conn);
+			return;
+		}
+		input = secure_plaintext(conn->client_secure);
+	}
+	evbuffer_drain(input, evbuffer_get_length(input));
+}
+
+void finish_local_response(conn_t *conn)
+{
+	if (conn->client_eof) {
+		free_conn(conn);
+		return;
+	}
+	conn->close_client_after_drain = false;
+	conn->close_after_client_eof = true;
+	finish_client_write(conn);
+}
+
 void stream_client_event_cb(struct bufferevent *bev, short events, void *arg)
 {
-	(void)bev;
-
 	conn_t *conn = arg;
 	const struct route *r = conn->route;
 
@@ -293,6 +353,16 @@ void stream_client_event_cb(struct bufferevent *bev, short events, void *arg)
 	}
 
 	if (events & BEV_EVENT_EOF) {
+		/* A protected file or builtin response can outlive the request. */
+		if (conn->client_secure && conn->close_client_after_drain) {
+			if (!secure_finished(conn->client_secure)) {
+				secure_pipe_abort(conn);
+				return;
+			}
+			conn->client_eof = true;
+			bufferevent_disable(bev, EV_READ);
+			return;
+		}
 		goto out_free;
 	}
 
@@ -302,10 +372,103 @@ out_free:
 	free_conn(conn);
 }
 
+static int queue_proxy_header(conn_t *conn)
+{
+	const struct route *r = conn->route;
+	evutil_socket_t client_fd = bufferevent_getfd(conn->client);
+	if (r->opts.proxy_v2) {
+		struct sockaddr_storage local_addr;
+		socklen_t local_len = sizeof(local_addr);
+
+		memset(&local_addr, 0, sizeof(local_addr));
+
+		if (!conn->original_dst_len &&
+		    getsockname(client_fd, (struct sockaddr *)&local_addr, &local_len) < 0) {
+			perror("getsockname");
+			return -1;
+		}
+
+		if (conn->original_dst_len) {
+			local_addr = conn->original_dst;
+			local_len = conn->original_dst_len;
+		}
+
+		if (conn->peer_addr_len <= 0) {
+			LOG_ERROR("invalid client address");
+			return -1;
+		}
+
+		if (conn->peer_addr.ss_family != local_addr.ss_family ||
+		    (local_addr.ss_family != AF_INET && local_addr.ss_family != AF_INET6)) {
+			LOG_ERROR("PROXY v2 requires matching IPv4 or IPv6 endpoints");
+			return -1;
+		}
+
+		unsigned char hdr[256];
+		size_t hdr_len = 0;
+
+		int rc = proxy_v2_build(
+			hdr,
+			sizeof(hdr),
+			(const struct sockaddr *)&conn->peer_addr,
+			conn->peer_addr_len,
+			(const struct sockaddr *)&local_addr,
+			local_len,
+			SOCK_STREAM,
+			&hdr_len
+		);
+
+		if (rc == 0) {
+			rc = secure_write(conn->upstream_secure,
+				bufferevent_get_output(conn->upstream), hdr, hdr_len);
+			if (rc < 0) {
+				rc = -EIO;
+			}
+		}
+
+		if (rc < 0) {
+			LOG_ERROR("failed to write PROXY v2 header", "err", _LOGV(strerror(-rc)));
+			return -1;
+		}
+	}
+	return 0;
+}
+
+static void start_pipe(conn_t *conn)
+{
+	cancel_setup_timer(conn);
+	clear_idle_timeout(conn);
+	if (queue_proxy_header(conn) != 0 || start_conn_idle_timer(conn) != 0) {
+		free_conn(conn);
+		return;
+	}
+	if (conn->client_secure || conn->upstream_secure) {
+		secure_pipe_start(conn);
+		return;
+	}
+	bufferevent_setcb(conn->client, pipe_client_read_cb, pipe_client_write_cb,
+		stream_client_event_cb, conn);
+	bufferevent_setcb(conn->upstream, pipe_upstream_read_cb, pipe_upstream_write_cb,
+		stream_upstream_event_cb, conn);
+	bufferevent_enable(conn->client, EV_READ | EV_WRITE);
+	if (evbuffer_get_length(bufferevent_get_input(conn->client)) > 0)
+		pipe_client_read_cb(conn->client, conn);
+}
+
+static void secure_upstream_read_cb(struct bufferevent *bev, void *arg)
+{
+	conn_t *conn = arg;
+	if (secure_receive(conn->upstream_secure, bufferevent_get_input(bev),
+	    bufferevent_get_output(bev)) != 0) {
+		secure_pipe_abort(conn);
+		return;
+	}
+	if (secure_ready(conn->upstream_secure))
+		start_pipe(conn);
+}
+
 void stream_upstream_event_cb(struct bufferevent *bev, short events, void *arg)
 {
-	(void)bev;
-
 	conn_t *conn = arg;
 	const struct route *r = conn->route;
 
@@ -313,13 +476,23 @@ void stream_upstream_event_cb(struct bufferevent *bev, short events, void *arg)
 
 	if (events & BEV_EVENT_CONNECTED) {
 		conn->upstream_connected = true;
+		if (!r->opts.secure.cipher) {
+			start_pipe(conn);
+			return;
+		}
 		clear_idle_timeout(conn);
-		start_conn_idle_timer(conn);
+		conn->upstream_secure = secure_start(&r->opts.secure, false,
+			r->opts.proxy_v2, bufferevent_get_output(bev));
+		if (!conn->upstream_secure || arm_setup_timer(conn, r->opts.connect_timeout_sec)) {
+			secure_pipe_abort(conn);
+			return;
+		}
+		bufferevent_setcb(bev, secure_upstream_read_cb, NULL, stream_upstream_event_cb, conn);
+		return;
+	}
 
-		bufferevent_enable(conn->client, EV_READ | EV_WRITE);
-		/* A complete PROXY header may have arrived with application data. */
-		if (evbuffer_get_length(bufferevent_get_input(conn->client)) > 0)
-			pipe_client_read_cb(conn->client, conn);
+	if (conn->upstream_secure || conn->client_secure || r->opts.secure.cipher) {
+		secure_pipe_abort(conn);
 		return;
 	}
 
@@ -479,6 +652,7 @@ static void start_conn_after_proxy(conn_t *conn) {
 	const struct route *r = conn->route;
 	evutil_socket_t client_fd = bufferevent_getfd(conn->client);
 
+	cancel_setup_timer(conn);
 	if (r->upstream.kind == ENDPOINT_BUILTIN) {
 		start_stream_builtin(conn);
 		return;
@@ -508,8 +682,8 @@ static void start_conn_after_proxy(conn_t *conn) {
 	bufferevent_setwatermark(conn->client, EV_READ, 0, STREAM_READ_HIGH_WATER);
 	bufferevent_setwatermark(conn->upstream, EV_READ, 0, STREAM_READ_HIGH_WATER);
 
-	bufferevent_setcb(conn->client, pipe_client_read_cb, pipe_client_write_cb, stream_client_event_cb, conn);
-	bufferevent_setcb(conn->upstream, pipe_upstream_read_cb, pipe_upstream_write_cb, stream_upstream_event_cb, conn);
+	bufferevent_setcb(conn->client, NULL, NULL, stream_client_event_cb, conn);
+	bufferevent_setcb(conn->upstream, NULL, NULL, stream_upstream_event_cb, conn);
 
 	/*
 	 * Do not read from the client yet.
@@ -545,65 +719,6 @@ static void start_conn_after_proxy(conn_t *conn) {
 		}
 	}
 
-	if (r->opts.proxy_v2) {
-		struct sockaddr_storage local_addr;
-		socklen_t local_len = sizeof(local_addr);
-
-		memset(&local_addr, 0, sizeof(local_addr));
-
-		if (!conn->original_dst_len &&
-		    getsockname(client_fd, (struct sockaddr *)&local_addr, &local_len) < 0) {
-			perror("getsockname");
-			free_conn(conn);
-			return;
-		}
-
-		if (conn->original_dst_len) {
-			local_addr = conn->original_dst;
-			local_len = conn->original_dst_len;
-		}
-
-		if (conn->peer_addr_len <= 0) {
-			LOG_ERROR("invalid client address");
-			free_conn(conn);
-			return;
-		}
-
-		if (conn->peer_addr.ss_family != local_addr.ss_family ||
-		    (local_addr.ss_family != AF_INET && local_addr.ss_family != AF_INET6)) {
-			LOG_ERROR("PROXY v2 requires matching IPv4 or IPv6 endpoints");
-			free_conn(conn);
-			return;
-		}
-
-		unsigned char hdr[256];
-		size_t hdr_len = 0;
-
-		int rc = proxy_v2_build(
-			hdr,
-			sizeof(hdr),
-			(const struct sockaddr *)&conn->peer_addr,
-			conn->peer_addr_len,
-			(const struct sockaddr *)&local_addr,
-			local_len,
-			SOCK_STREAM,
-			&hdr_len
-		);
-
-		if (rc == 0) {
-			rc = bufferevent_write(conn->upstream, hdr, hdr_len);
-			if (rc < 0) {
-				rc = -EIO;
-			}
-		}
-
-		if (rc < 0) {
-			LOG_ERROR("failed to write PROXY v2 header", "err", _LOGV(strerror(-rc)));
-			free_conn(conn);
-			return;
-		}
-	}
-
 	/*
 	 * Enable upstream writes so the async connect can complete.
 	 * Client reads are enabled only after BEV_EVENT_CONNECTED.
@@ -611,10 +726,29 @@ static void start_conn_after_proxy(conn_t *conn) {
 	bufferevent_enable(conn->upstream, EV_READ | EV_WRITE);
 }
 
-static void proxy_v2_client_read_cb(struct bufferevent *bev, void *arg)
+static void setup_client_read_cb(struct bufferevent *bev, void *arg)
 {
 	conn_t *conn = arg;
 	struct evbuffer *input = bufferevent_get_input(bev);
+	if (conn->client_secure) {
+		if (secure_receive(conn->client_secure, input, bufferevent_get_output(bev)) != 0) {
+			secure_pipe_abort(conn);
+			return;
+		}
+		if (!secure_ready(conn->client_secure))
+			return;
+		if (!conn->route->opts.accept_proxy_v2) {
+			bufferevent_disable(bev, EV_READ);
+			start_conn_after_proxy(conn);
+			return;
+		}
+		input = secure_plaintext(conn->client_secure);
+		if (!evbuffer_get_length(input)) {
+			if (secure_finished(conn->client_secure))
+				secure_pipe_abort(conn);
+			return;
+		}
+	}
 	size_t available = evbuffer_get_length(input);
 	const unsigned char *data = evbuffer_pullup(input, available);
 	struct sockaddr_storage src, dst;
@@ -623,11 +757,17 @@ static void proxy_v2_client_read_cb(struct bufferevent *bev, void *arg)
 	bool has_addresses = false;
 	int rc = proxy_v2_parse_tcp(data, available, &src, &src_len,
 		&dst, &dst_len, &header_len, &has_addresses);
-	if (rc == -EAGAIN)
+	if (rc == -EAGAIN) {
+		if (conn->client_secure && secure_finished(conn->client_secure))
+			secure_pipe_abort(conn);
 		return;
+	}
 	if (rc != 0) {
 		LOG_WARN("invalid incoming PROXY v2 header", "listen", _LOGV_ENDPOINT(&conn->route->listen));
-		free_conn(conn);
+		if (conn->client_secure)
+			secure_pipe_abort(conn);
+		else
+			free_conn(conn);
 		return;
 	}
 	if (has_addresses) {
@@ -660,10 +800,23 @@ void worker_adopt_client_fd(struct worker *w, struct worker_stream_client_msg *a
 		evutil_closesocket(ac->fd);
 		return;
 	}
-	if (ac->route->opts.accept_proxy_v2) {
+	const struct route_options *opts = &ac->route->opts;
+	if (opts->accept_secure.cipher) {
+		conn->client_secure = secure_start(&opts->accept_secure, true,
+			opts->accept_proxy_v2, bufferevent_get_output(conn->client));
+		if (!conn->client_secure || arm_setup_timer(conn, opts->connect_timeout_sec)) {
+			free_conn(conn);
+			return;
+		}
+		bufferevent_setwatermark(conn->client, EV_READ, 0, PROXY_V2_MAX_HEADER);
+		bufferevent_setcb(conn->client, setup_client_read_cb, NULL, stream_client_event_cb, conn);
+		bufferevent_enable(conn->client, EV_READ | EV_WRITE);
+		return;
+	}
+	if (opts->accept_proxy_v2) {
 		struct timeval timeout = { .tv_sec = 5, .tv_usec = 0 };
 		bufferevent_setwatermark(conn->client, EV_READ, 0, PROXY_V2_MAX_HEADER);
-		bufferevent_setcb(conn->client, proxy_v2_client_read_cb, NULL,
+		bufferevent_setcb(conn->client, setup_client_read_cb, NULL,
 			stream_client_event_cb, conn);
 		bufferevent_set_timeouts(conn->client, &timeout, NULL);
 		bufferevent_enable(conn->client, EV_READ);

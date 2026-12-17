@@ -1,7 +1,7 @@
 FROM alpine:3.23 AS build
 
 RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
-	apk add --update-cache build-base libevent-dev libevent-static
+	apk add --update-cache build-base libevent-dev libevent-static libsodium-dev libsodium-static pkgconf
 
 RUN mkdir /build
 WORKDIR /build

@@ -21,6 +21,7 @@ from . import test_udp_idle_timeout
 from . import test_haproxy_proxy_v2
 from . import test_udp_proxy_v2
 from . import test_accept_proxy_v2
+from . import test_secure_stream
 from . import test_unix_listeners
 
 
@@ -38,6 +39,7 @@ STANDALONE_TEST_MODULES = [
 	test_haproxy_proxy_v2,
 	test_udp_proxy_v2,
 	test_accept_proxy_v2,
+	test_secure_stream,
 	test_tcp_backpressure,
 	test_tcp_idle_timeout,
 	test_tcp_keep_alive,

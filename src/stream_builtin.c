@@ -5,15 +5,7 @@
 #include "klog.h"
 #include "stream_builtin.h"
 #include "stream_conn.h"
-
-static void builtin_client_read_cb(struct bufferevent *bev, void *arg)
-{
-	struct evbuffer *input = bufferevent_get_input(bev);
-
-	(void)arg;
-
-	evbuffer_drain(input, evbuffer_get_length(input));
-}
+#include "stream_pipe.h"
 
 static void builtin_http_close_after_write_cb(struct bufferevent *bev, void *arg)
 {
@@ -24,8 +16,7 @@ static void builtin_http_close_after_write_cb(struct bufferevent *bev, void *arg
 		return;
 	}
 
-	finish_client_write(conn);
-	conn->close_after_client_eof = true;
+	finish_local_response(conn);
 }
 
 static void builtin_close_after_write_cb(struct bufferevent *bev, void *arg)
@@ -108,6 +99,21 @@ int start_stream_builtin(conn_t *conn)
 
 	set_client_idle_timeout(conn, r);
 
+	if (conn->client_secure && (res.action == X_BUILTIN_ACTION_CLOSE ||
+	    res.action == X_BUILTIN_ACTION_HTTP_RESP)) {
+		struct evbuffer *output = bufferevent_get_output(conn->client);
+		if (secure_write(conn->client_secure, output, (const unsigned char *)res.data,
+		    res.data_len) || secure_finish(conn->client_secure, output)) {
+			secure_pipe_abort(conn);
+			return -EIO;
+		}
+		conn->close_client_after_drain = true;
+		bufferevent_setcb(conn->client, discard_client_read_cb, builtin_http_close_after_write_cb,
+			stream_client_event_cb, conn);
+		bufferevent_enable(conn->client, EV_READ | EV_WRITE);
+		return 0;
+	}
+
 	switch (res.action) {
 	case X_BUILTIN_ACTION_CLOSE:
 		if (res.data_len > 0) {
@@ -123,7 +129,7 @@ int start_stream_builtin(conn_t *conn)
 		if (res.data_len > 0) {
 			bufferevent_setcb(
 				conn->client,
-				builtin_client_read_cb,
+				discard_client_read_cb,
 				builtin_http_close_after_write_cb,
 				stream_client_event_cb,
 				conn
@@ -135,7 +141,7 @@ int start_stream_builtin(conn_t *conn)
 			conn->close_after_client_eof = true;
 			bufferevent_setcb(
 				conn->client,
-				builtin_client_read_cb,
+				discard_client_read_cb,
 				NULL,
 				stream_client_event_cb,
 				conn
@@ -145,7 +151,7 @@ int start_stream_builtin(conn_t *conn)
 		return 0;
 
 	case X_BUILTIN_ACTION_DISCARD:
-		bufferevent_setcb(conn->client, builtin_client_read_cb, NULL, stream_client_event_cb, conn);
+		bufferevent_setcb(conn->client, discard_client_read_cb, NULL, stream_client_event_cb, conn);
 		bufferevent_enable(conn->client, EV_READ);
 		return 0;
 

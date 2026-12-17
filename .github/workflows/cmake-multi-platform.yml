@@ -79,6 +79,7 @@ jobs:
         run: |
           apk add --no-cache \
             build-base \
+            libsodium-dev libsodium-static pkgconf \
             python3 \
             strace \
             haproxy
@@ -234,7 +235,7 @@ jobs:
               apt-get update
               apt-get install -y --no-install-recommends \
                 build-essential \
-                libevent-dev \
+                libevent-dev libsodium-dev \
                 pkg-config \
                 python3 \
                 ca-certificates
@@ -263,7 +264,7 @@ jobs:
           release: "14.2"
           usesh: true
           prepare: |
-            pkg install -y gmake pkgconf libevent python3 pcre2 haproxy
+            pkg install -y gmake pkgconf libevent libsodium python3 pcre2 haproxy
           run: |
             set -eu
 
@@ -305,6 +306,8 @@ jobs:
       - name: Install deps
         run: |
           brew list libevent >/dev/null 2>&1 || brew install libevent
+          brew list pkgconf >/dev/null 2>&1 || brew install pkgconf
+          brew list libsodium >/dev/null 2>&1 || brew install libsodium
           brew list haproxy >/dev/null 2>&1 || brew install haproxy
 
       - *set_build_version
@@ -351,6 +354,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-libevent
+            mingw-w64-ucrt-x86_64-libsodium
             mingw-w64-ucrt-x86_64-python
 
       - name: Set Build Version

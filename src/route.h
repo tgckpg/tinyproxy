@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "endpoint.h"
+#include "secure_stream.h"
 
 #define ROUTE_HOST_MAX 256
 #define ROUTE_DEFAULT_IDLE_TIMEOUT_SEC 60
@@ -26,6 +27,8 @@ enum broadcast_reply_mode {
 };
 
 struct route_options {
+	struct secure_config secure;
+	struct secure_config accept_secure;
 	bool proxy_v2;
 	bool accept_proxy_v2;
 	bool keep_alive;

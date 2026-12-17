@@ -60,4 +60,6 @@ else
 PKG_CONFIG_STATIC :=
 endif
 
+CPPFLAGS += $(shell $(PKG_CONFIG) --cflags libsodium)
+LDLIBS += $(shell $(PKG_CONFIG) $(PKG_CONFIG_STATIC) --libs libsodium)
 LDLIBS += $(WINDOWS_LDLIBS)

@@ -81,6 +81,14 @@ Accept v2 from a trusted load balancer and send v2 upstream:
 
 	listen tcp 127.0.0.1:443 tcp 10.0.1.1:443 accept_proxy_v2,proxy_v2
 
+Protect a link between tinyproxy instances using a shared key file:
+
+	listen tcp :443 tcp 10.0.0.2:9443 secure=chacha20-poly1305:/etc/tinyproxy/edge.key
+
+On the receiving host:
+
+	listen tcp 10.0.0.2:9443 tcp 127.0.0.1:443 accept_secure=chacha20-poly1305:/etc/tinyproxy/edge.key
+
 Forward UDP traffic:
 
 	listen udp 0.0.0.0:5353 udp 10.0.1.1:53

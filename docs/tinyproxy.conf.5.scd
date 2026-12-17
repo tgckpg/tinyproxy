@@ -27,10 +27,25 @@ accept_proxy_v2
 	Require a PROXY protocol v2 header from the incoming TCP connection.
 	The header is removed before forwarding data. IPv4 and IPv6 TCP
 	addresses, the LOCAL command, the UNSPEC family, and extra TLVs are accepted.
-	Only enable this on listeners reachable by trusted senders: the header
-	is unauthenticated and can claim any client address. Keep the listener
-	behind a firewall or bind it to a private interface. Direct clients
-	without a header are rejected. Default: false.
+	Restrict this listener to trusted senders. Without accept_secure the
+	header is unauthenticated and can claim any client address. Direct
+	clients without a header are rejected. Default: false.
+
+secure=chacha20-poly1305:KEY_FILE
+	Protect the outgoing TCP connection to a tinyproxy peer. Both directions
+	are encrypted and authenticated, including the optional proxy_v2 header.
+	The peer must enable accept_secure with the same suite and key. Default: off.
+
+accept_secure=chacha20-poly1305:KEY_FILE
+	Require an authenticated tinyproxy connection on this TCP listener.
+	If the sender uses proxy_v2, enable accept_proxy_v2 here. The two peers
+	must agree on PROXY mode. Each handshake uses connect_timeout seconds.
+	Plain connections and incorrect keys are rejected. Default: off.
+
+	For either option use a file containing 64 random hexadecimal digits
+	(32 bytes, optional trailing LF or CRLF). Read once at startup. Generate
+	with openssl rand -hex 32 and protect the file from other users. Use a
+	separate key per link. The experimental protocol has no forward secrecy.
 
 sni_sniff
 	Enable passive SNI sniffing for TLS traffic.

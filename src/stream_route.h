@@ -1,6 +1,7 @@
 #ifndef STREAM_ROUTE_H
 #define STREAM_ROUTE_H
 
+#include <stdio.h>
 #include <event2/listener.h>
 #include <event2/bufferevent.h>
 #include <event2/util.h>
@@ -26,6 +27,12 @@ typedef struct conn_s {
 
 	struct bufferevent *client;
 	struct bufferevent *upstream;
+	struct secure_stream *client_secure;
+	struct secure_stream *upstream_secure;
+	struct event *setup_timer;
+	FILE *reply_file;
+	bool client_eof;
+	bool upstream_eof;
 
 	struct sockaddr_storage peer_addr;
 	socklen_t peer_addr_len;

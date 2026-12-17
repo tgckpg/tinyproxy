@@ -59,6 +59,21 @@ tinyproxy -c tinyproxy.conf
 
 check example/tinyproxy.conf or use `man 5 tinyproxy` after `make install-man` for details
 
+## Protected TCP links (experimental)
+
+Build with libevent, libsodium and pkg-config. Two tinyproxy processes can
+authenticate and encrypt a TCP hop, including its optional PROXY v2 header.
+Use `secure` on the dialer and `accept_secure` on the listener with the same
+random key file. For example, place one route on each host.
+
+```text
+listen tcp :443 tcp 10.0.0.2:9443 secure=chacha20-poly1305:/etc/tinyproxy/edge.key,proxy_v2
+listen tcp 10.0.0.2:9443 tcp 127.0.0.1:443 accept_secure=chacha20-poly1305:/etc/tinyproxy/edge.key,accept_proxy_v2
+```
+
+See [key generation, a local test and the wire format](docs/secure-stream.md).
+Use a different key per link. The protocol has no forward secrecy.
+
 ## Non-goals
 
 - TLS termination
