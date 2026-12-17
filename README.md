@@ -12,8 +12,9 @@ An L4 proxy designed to act as a tiny transparent shim.
 ## Reliable UDP between two tinyproxy instances
 
 The experimental [RUDP transport](docs/rudp.md) carries independent TCP
-streams over one authenticated UDP route. It uses libevent and libsodium.
-Each route requires a dedicated pre-shared key and one peer at each end.
+streams over a UDP route between two peers. Omit both key options for
+plaintext on a trusted link. Use `secure` on the dialer and `accept_secure`
+on the listener for authenticated encryption. The modes must match.
 
 ## Configuration
 

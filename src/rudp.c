@@ -1,13 +1,13 @@
-#include "rudp_internal.h"
+#include "rudp_flow.h"
 #include "bind.h"
 
 #include <stdlib.h>
 #include <string.h>
 #include <sodium.h>
 
-/* TR1: handshake tags use HMAC-SHA256. Every established datagram uses
- * ChaCha20-Poly1305 with an explicit sequence number, including ACKs,
- * retransmissions and control traffic. See docs/rudp.md. */
+/* The route selects the wire format. Protected peers use TR1H/S/D.
+ * Plain peers use TR1O/P and never negotiate an upgrade or downgrade.
+ * Both use the same packet numbers, stream framing and loss recovery. */
 #define HEADER 20
 #define TAG crypto_aead_chacha20poly1305_ietf_ABYTES
 #define MAX_PACKET (HEADER + 1 + RUDP_BODY + TAG)
@@ -88,13 +88,21 @@ int rudp_emit(struct rudp_route *r, enum packet_kind kind, const void *body, siz
 	unsigned char wire[MAX_PACKET], nonce[12] = {0};
 	if (!r->ready || len > RUDP_BODY || r->tx == UINT64_MAX)
 		return -1;
-	memcpy(wire, "TR1D", 4);
 	memcpy(wire + 4, r->keys.id, 8);
-	put64(nonce + 4, ++r->tx);
-	memcpy(wire + 12, nonce + 4, 8);
+	put64(wire + 12, ++r->tx);
 	wire[HEADER] = (unsigned char)kind;
 	if (len)
 		memcpy(wire + HEADER + 1, body, len);
+	if (!r->psk) {
+		/* Only an opener sent before the first reply can create a
+		 * session. Retries use the same ID and a new packet number. */
+		bool open = !r->server && !r->packets.high && kind == PK_SEGMENT &&
+			len > SEG_HEADER && !get64((const unsigned char *)body + 4);
+		memcpy(wire, open ? "TR1O" : "TR1P", 4);
+		return send_packet(r, &r->peer, wire, HEADER + 1 + len);
+	}
+	memcpy(wire, "TR1D", 4);
+	memcpy(nonce + 4, wire + 12, 8);
 	if (crypto_aead_chacha20poly1305_ietf_encrypt(wire + HEADER, NULL,
 	    wire + HEADER, len + 1, wire, HEADER, NULL, nonce, r->keys.tx))
 		return -1;
@@ -103,6 +111,8 @@ int rudp_emit(struct rudp_route *r, enum packet_kind kind, const void *body, siz
 
 void rudp_disconnect(struct rudp_route *r)
 {
+	if (r->ready && r->server && !r->psk)
+		r->retired[r->retire_at++ % RUDP_RETIRED] = get64(r->keys.id);
 	r->ready = false;
 	evtimer_del(r->pump);
 	rudp_drop_flows(r);
@@ -139,19 +149,18 @@ static void establish(struct rudp_route *r, const struct rudp_peer *peer, uint64
 	if (!r->server) {
 		/* PROXY input can take longer than the listener's challenge
 		 * lifetime. Normally the first segment already confirms it. */
-		if (r->route->opts.accept_proxy_v2)
+		if (r->psk && r->route->opts.accept_proxy_v2)
 			rudp_emit(r, PK_CONFIRM, NULL, 0);
 		rudp_activate(r);
 	}
 }
 
-static void receive_packet(struct rudp_route *r, const struct rudp_peer *from,
-	unsigned char *wire, size_t n)
+static bool accept_protected(struct rudp_route *r, const struct rudp_peer *from,
+	unsigned char *wire, size_t n, uint64_t now)
 {
-	uint64_t now = rudp_now(r);
 	if (r->server && n == sizeof(r->hello) && !memcmp(wire, "TR1H", 4)) {
 		challenge(r, from, wire, now);
-		return;
+		return false;
 	}
 	if (!r->server && !r->ready && r->count && n == sizeof(r->response) &&
 	    !memcmp(wire, "TR1S", 4) && same_peer(from, &r->peer) &&
@@ -159,29 +168,79 @@ static void receive_packet(struct rudp_route *r, const struct rudp_peer *from,
 	    !crypto_auth_hmacsha256_verify(wire + 68, wire, 68, r->psk)) {
 		derive(r, &r->pending, wire);
 		establish(r, from, now);
-		return;
+		return false;
 	}
 	if (n < HEADER + TAG + 1 || n > MAX_PACKET || memcmp(wire, "TR1D", 4))
-		return;
+		return false;
 	bool pending = r->server && now < r->challenge_until &&
 		same_peer(from, &r->candidate) && !memcmp(wire + 4, r->pending.id, 8);
 	if (!pending && (!r->ready || !same_peer(from, &r->peer) ||
 	    memcmp(wire + 4, r->keys.id, 8)))
-		return;
+		return false;
 	unsigned char nonce[12] = {0};
 	memcpy(nonce + 4, wire + 12, 8);
 	const unsigned char *key = pending ? r->pending.rx : r->keys.rx;
 	if (crypto_aead_chacha20poly1305_ietf_decrypt(wire + HEADER, NULL, NULL,
 	    wire + HEADER, n - HEADER, wire, HEADER, nonce, key))
-		return;
-	uint64_t seq = get64(wire + 12);
+		return false;
 	if (pending)
 		establish(r, from, now);
+	return true;
+}
+
+static bool accept_plain(struct rudp_route *r, const struct rudp_peer *from,
+	const unsigned char *wire, size_t n, uint64_t now)
+{
+	if (n < HEADER + 1 || n > MAX_PACKET - TAG || !get64(wire + 12))
+		return false;
+	bool open = !memcmp(wire, "TR1O", 4);
+	if (!open && memcmp(wire, "TR1P", 4))
+		return false;
+	if (wire[HEADER] < PK_SEGMENT || wire[HEADER] > PK_CLOSE)
+		return false;
+	if (open) {
+		const unsigned char *p = wire + HEADER + 1;
+		size_t len = n - HEADER - 1;
+		if (!r->server || wire[HEADER] != PK_SEGMENT || len <= SEG_HEADER)
+			return false;
+		uint32_t stream_id;
+		memcpy(&stream_id, p, sizeof(stream_id));
+		if (!stream_id || get64(p + 4) || (p[12] & ~SEG_FIN) ||
+		    p[SEG_HEADER] >= len - SEG_HEADER)
+			return false;
+	}
+	uint64_t id = get64(wire + 4);
+	if (r->ready && id == get64(r->keys.id))
+		return same_peer(from, &r->peer);
+	/* A different peer cannot interrupt active streams. Delayed control
+	 * packets and data from a warm link cannot reopen a closed session. */
+	if (!open || !id || r->count)
+		return false;
+	for (unsigned int i = 0; i < RUDP_RETIRED; ++i)
+		if (r->retired[i] == id)
+			return false;
+	memcpy(r->pending.id, wire + 4, sizeof(r->pending.id));
+	establish(r, from, now);
+	return true;
+}
+
+static void receive_packet(struct rudp_route *r, const struct rudp_peer *from,
+	unsigned char *wire, size_t n)
+{
+	uint64_t now = rudp_now(r);
+	if (r->psk) {
+		if (!accept_protected(r, from, wire, n, now))
+			return;
+		n -= TAG;
+	} else if (!accept_plain(r, from, wire, n, now)) {
+		return;
+	}
+	uint64_t seq = get64(wire + 12);
 	if (!rudp_first(&r->packets, seq))
 		return;
 	r->last_rx = now;
 	enum packet_kind kind = wire[HEADER];
-	size_t len = n - HEADER - TAG - 1;
+	size_t len = n - HEADER - 1;
 	if (kind == PK_CLOSE && !len)
 		rudp_disconnect(r);
 	else if (kind >= PK_SEGMENT && kind <= PK_RESET)
@@ -209,6 +268,13 @@ void rudp_demand(struct rudp_route *r)
 	if (r->ready || r->server || !r->count)
 		return;
 	uint64_t now = rudp_now(r);
+	if (!r->psk) {
+		do {
+			randombytes_buf(r->pending.id, sizeof(r->pending.id));
+		} while (!get64(r->pending.id));
+		establish(r, &r->peer, now);
+		return;
+	}
 	if (now < r->next_hello)
 		return;
 	if (!r->next_hello)
@@ -249,7 +315,16 @@ int rudp_start(struct stream_route_ctx *ctx)
 	r->route = route;
 	r->base = ctx->accept_base;
 	r->server = route->listen.proto == PROTO_RUDP;
-	r->psk = r->server ? route->opts.accept_secure.key : route->opts.secure.key;
+	const struct secure_config *config = r->server ? &route->opts.accept_secure : &route->opts.secure;
+	r->psk = config->cipher ? config->key : NULL;
+	if (!r->psk) {
+		/* Plain dialers still use libsodium's RNG for session IDs. */
+		if (!r->server && sodium_init() < 0) {
+			rudp_stop(ctx);
+			return -EIO;
+		}
+		LOG_WARN("RUDP plaintext, no authentication", "line", _LOGV(route->line_no));
+	}
 	struct rudp_peer local;
 	int rc = -EINVAL;
 	if (endpoint_to_sockaddr(&route->listen, &local.address, &local.len) ||

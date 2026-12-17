@@ -31,13 +31,19 @@ link sees the plaintext. The protocol has no forward secrecy.
 # RUDP
 
 The experimental rudp endpoint connects two tinyproxy instances over UDP.
-One authenticated handshake establishes directional ChaCha20-Poly1305
-keys. Multiple independent TCP streams share the route. Each stream has
+Without key options the link carries plaintext and skips the handshake.
+Anyone with access to the path can read, inject or replay traffic.
+For authenticated encryption, configure secure on the dialer and
+accept_secure on the listener with a shared key. An authenticated handshake
+establishes directional ChaCha20-Poly1305 keys. There is no automatic fallback.
+
+Multiple independent TCP streams share the route. Each stream has
 ordered delivery, selective acknowledgements and bidirectional half-close.
 Every retransmission uses a fresh packet number. A route has one peer.
-A new session closes existing streams. There is no forward secrecy.
+An authenticated replacement closes existing streams. Plaintext sessions
+can only replace idle sessions. There is no forward secrecy.
 
-The dialer retains idle keys for 60 seconds without sending keepalives.
+The dialer retains idle session state for 60 seconds without sending keepalives.
 The listener allows a further 30 seconds. Processing runs on the main
 event loop. See docs/rudp.md for configuration and protocol limits.
 

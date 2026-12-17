@@ -13,6 +13,7 @@
 #define RUDP_HISTORY 4096
 #define RUDP_FLOW_LIMIT 4096
 #define RUDP_SLOTS 64
+#define RUDP_RETIRED 64
 
 enum packet_kind { PK_SEGMENT = 1, PK_ACK, PK_PROBE, PK_RESET, PK_CLOSE, PK_CONFIRM };
 
@@ -47,6 +48,9 @@ struct rudp_route {
 	struct rudp_peer peer, candidate, backend;
 	unsigned char hello[68], response[100];
 	struct rudp_keys keys, pending;
+	/* Recently closed plaintext IDs, to suppress delayed opens. */
+	uint64_t retired[RUDP_RETIRED];
+	unsigned int retire_at;
 	uint64_t tx, hello_sent, last_rx, challenge_until, next_hello, idle_since;
 	unsigned int retry_ms;
 	struct rudp_window packets, streams;

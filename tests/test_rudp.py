@@ -60,11 +60,13 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 		for name in ("link", "wrong"):
 			(cls.root / name).write_text(os.urandom(32).hex() + "\n")
 
-	def dialer(self, port=LINK):
-		return f"tcp {HOST}:{FRONT} rudp {HOST}:{port} secure=chacha20-poly1305:{self.root}/link"
+	def dialer(self, port=LINK, key="link"):
+		route = f"tcp {HOST}:{FRONT} rudp {HOST}:{port}"
+		return route if key is None else route + f" secure=chacha20-poly1305:{self.root}/{key}"
 
 	def listener(self, key="link"):
-		return f"rudp {HOST}:{LINK} tcp {HOST}:{BACK} accept_secure=chacha20-poly1305:{self.root}/{key}"
+		route = f"rudp {HOST}:{LINK} tcp {HOST}:{BACK}"
+		return route if key is None else route + f" accept_secure=chacha20-poly1305:{self.root}/{key}"
 
 	@asynccontextmanager
 	async def proxy(self, route):
@@ -118,9 +120,15 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 		return relay
 
 	async def test_loss_multiplex_and_half_close(self):
+		await self.check_loss("link")
+
+	async def test_plain_loss_multiplex_and_half_close(self):
+		await self.check_loss(None)
+
+	async def check_loss(self, key):
 		relay = await self.relay()
 		server = await asyncio.start_server(self.echo, HOST, BACK)
-		async with server, self.proxy(self.listener()), self.proxy(self.dialer(port=RELAY)) as log:
+		async with server, self.proxy(self.listener(key)), self.proxy(self.dialer(RELAY, key)) as log:
 			await self.exchange(b"")
 			relay.drop = True
 			await self.exchange(os.urandom(512 * 1024 + 7))
@@ -161,6 +169,12 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 			await self.exchange(b"after abort")
 
 	async def test_proxy_v2_and_backpressure(self):
+		await self.check_proxy_v2("link")
+
+	async def test_plain_proxy_v2_and_backpressure(self):
+		await self.check_proxy_v2(None)
+
+	async def check_proxy_v2(self, key):
 		async def reply(reader, writer):
 			try:
 				await asyncio.sleep(0.1)
@@ -170,8 +184,8 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 				writer.close()
 
 		server = await asyncio.start_server(reply, HOST, BACK)
-		opts = ",accept_proxy_v2,proxy_v2"
-		async with server, self.proxy(self.listener() + opts), self.proxy(self.dialer() + opts):
+		opts = ("," if key else " ") + "accept_proxy_v2,proxy_v2"
+		async with server, self.proxy(self.listener(key) + opts), self.proxy(self.dialer(key=key) + opts):
 			reader, writer = await asyncio.open_connection(HOST, FRONT)
 			try:
 				body = os.urandom(3 * 1024 * 1024 + 17)
@@ -205,6 +219,8 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 
 		async with await asyncio.start_server(unexpected, HOST, BACK):
 			for listener, dialer in [
+				(self.listener(), self.dialer(key=None) + " connect_timeout=1"),
+				(self.listener(None), self.dialer() + ",connect_timeout=1"),
 				(self.listener(key="wrong"), self.dialer() + ",connect_timeout=1"),
 				(self.listener(), self.dialer() + ",proxy_v2"),
 				(self.listener() + ",accept_proxy_v2", self.dialer()),
@@ -257,7 +273,10 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 
 	async def test_bad_routes(self):
 		for route in [
-			f"tcp :{FRONT} rudp {HOST}:{LINK}",
+			self.dialer(key=None) + " secure=",
+			self.listener("missing"),
+			self.dialer(key=None) + " secure=unknown:key",
+			self.listener(None) + " proxy_v2",
 			self.dialer().replace("tcp ", "udp "),
 			self.listener() + ",proxy_v2",
 			self.dialer().replace("secure=", "accept_secure="),
@@ -428,5 +447,100 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 				await asyncio.wait_for(recovered.wait(), 3)
 				self.assertEqual(accepted, [b"once"])
 				self.assertGreaterEqual(sum(len(p) == 50 for p in relay.clients), 2)
+			finally:
+				writer.close()
+
+	async def test_plain_cold_http_without_reverse_packet(self):
+		relay = await self.relay()
+		request = b"GET /shim HTTP/1.0\r\nHost: localhost\r\n\r\n"
+		response = b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+		seen = asyncio.Queue()
+
+		async def backend(reader, writer):
+			try:
+				await seen.put(await reader.readuntil(b"\r\n\r\n"))
+				writer.write(response)
+				await writer.drain()
+			finally:
+				writer.close()
+
+		# Hold every return packet until the backend receives the entire
+		# first HTTP request, proving the cold path needs no handshake.
+		relay.hook = lambda data, dest, server: server
+		server = await asyncio.start_server(backend, HOST, BACK)
+		async with server, self.proxy(self.listener(None)), self.proxy(self.dialer(RELAY, None)) as log:
+			reader, writer = await asyncio.open_connection(HOST, FRONT)
+			try:
+				writer.write(request)
+				self.assertEqual(await asyncio.wait_for(seen.get(), 3), request)
+				relay.hook = None
+				for packet in list(relay.replies):
+					relay.transport.sendto(packet, relay.client)
+				self.assertEqual(await asyncio.wait_for(reader.read(), 4), response)
+				self.assertEqual(relay.clients[0][:4], b"TR1O")
+				self.assertTrue(all(p[:4] in (b"TR1O", b"TR1P") for p in relay.clients))
+				self.assertIn(request, b"".join(p[34:] for p in relay.clients if p[20] == 1))
+				self.assertIn(response, b"".join(p[34:] for p in relay.replies if p[20] == 1))
+				self.assertIn(b"RUDP plaintext", os.pread(log.fileno(), 8192, 0))
+			finally:
+				writer.close()
+
+	async def test_plain_lost_opener_and_retired_id(self):
+		relay = await self.relay()
+		calls = []
+		opens = []
+
+		async def backend(reader, writer):
+			calls.append(True)
+			await self.echo(reader, writer)
+
+		def lose_first(data, dest, server):
+			if data.startswith(b"TR1O"):
+				opens.append(data)
+				return len(opens) == 1
+			return False
+
+		relay.hook = lose_first
+		server = await asyncio.start_server(backend, HOST, BACK)
+		async with server, self.proxy(self.listener(None)):
+			async with self.proxy(self.dialer(RELAY, None)):
+				await self.exchange(b"hello")
+				self.assertGreaterEqual(len(opens), 2)
+				self.assertEqual(opens[0][4:12], opens[1][4:12])
+				self.assertNotEqual(opens[0][12:20], opens[1][12:20])
+			await asyncio.sleep(0.05)
+			relay.transport.sendto(opens[0], (HOST, LINK))
+			await asyncio.sleep(0.05)
+			self.assertEqual(len(calls), 1)
+			async with self.proxy(self.dialer(RELAY, None)):
+				await self.exchange(b"new")
+				self.assertNotEqual(opens[0][4:12], opens[-1][4:12])
+				self.assertEqual(len(calls), 2)
+
+	async def test_plain_invalid_open_and_busy_peer(self):
+		relay = await self.relay()
+		connected = asyncio.Event()
+
+		async def backend(reader, writer):
+			connected.set()
+			await self.echo(reader, writer)
+
+		server = await asyncio.start_server(backend, HOST, BACK)
+		async with server, self.proxy(self.listener(None)), self.proxy(self.dialer(RELAY, None)):
+			# Session 9, packet 1, stream 1, sequence 0, no flags or PROXY.
+			opener = b"TR1O" + (9).to_bytes(8, "big") + (1).to_bytes(8, "big")
+			opener += b"\1\0\0\0\1" + bytes(10)
+			for invalid in (opener[:4], opener[:-1], b"TR1P" + opener[4:],
+			                opener[:-1] + b"\xff", opener + bytes(1200)):
+				relay.transport.sendto(invalid, (HOST, LINK))
+			await asyncio.sleep(0.05)
+			self.assertFalse(connected.is_set())
+			reader, writer = await asyncio.open_connection(HOST, FRONT)
+			try:
+				self.assertEqual(await asyncio.wait_for(reader.readexactly(2), 3), b"hi")
+				relay.transport.sendto(opener, (HOST, LINK))
+				writer.write(b"keep")
+				writer.write_eof()
+				self.assertEqual(await asyncio.wait_for(reader.read(), 3), b"peek")
 			finally:
 				writer.close()

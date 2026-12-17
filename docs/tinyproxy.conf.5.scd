@@ -110,10 +110,12 @@ udp [ADDR]:PORT
 	Support IPv4, IPv6
 
 rudp [ADDR]:PORT
-	Experimental encrypted UDP link between two tinyproxy peers.
-	Use tcp to rudp with secure on the dialer and rudp to tcp with
-	accept_secure on the listener. Use a dedicated key and UDP port
-	for each pair. A new authenticated dialer replaces the old one.
+	Experimental reliable UDP link. Use tcp to rudp on the dialer and
+	rudp to tcp on the listener. Without keys the link is plaintext,
+	unauthenticated and vulnerable to replay. Use only on trusted paths.
+	To encrypt, set secure on the dialer and accept_secure on the
+	listener with the same dedicated key. Modes must match. Use a
+	dedicated UDP port per pair. A new authenticated dialer replaces the old one.
 	Both endpoints support IPv4 and IPv6.
 
 unix /tmp/backend.sock

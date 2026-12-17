@@ -2,7 +2,7 @@
 
 This experimental transport carries TCP streams between two tinyproxy instances.
 A client still speaks ordinary TCP to A. B opens one TCP connection to the
-configured backend per stream. Only the A–B hop uses encrypted UDP.
+configured backend per stream. Only the A–B hop uses UDP. Encryption is optional.
 HTTP, TLS and server-first protocols can run inside it.
 
 Use this on a test route first. The protocol and congestion controller are new
@@ -13,6 +13,30 @@ bytes. Use end-to-end TLS where the application requires it.
 make
 make test-rudp
 ```
+
+## Plaintext on loopback
+
+Omit both key options to forward TCP streams over plaintext RUDP. For two
+local HTTP apps, put both routes in one file and run `bin/tinyproxy -c local.conf`.
+Point the client at `http://127.0.0.1:8000/` with its HTTP backend on port 8080.
+
+```text
+listen rudp 127.0.0.1:9443 tcp 127.0.0.1:8080
+listen tcp 127.0.0.1:8000 rudp 127.0.0.1:9443
+```
+
+The routes can also run in separate processes. Plaintext has no key file,
+handshake, authentication or encryption. All data and any PROXY v2 addresses
+are visible. Anyone able to reach the listener can attempt to connect to the
+backend. Local processes may also have access to loopback. A party on the
+path can forge data, ACKs or resets, or replay a request. Use plaintext only
+where you accept those risks. Startup logs warn about each plaintext route.
+
+## Encrypted links
+
+Set `secure` on A and `accept_secure` on B. The mode is fixed per route.
+A key on just one end prevents communication. An invalid key configuration
+fails startup. Protected routes never negotiate down to plaintext.
 
 Generate one fresh, random 32-byte pre-shared key for the pair. The key file
 contains 64 hex digits. Keep it separate from TCP keys and other routes.
@@ -66,23 +90,28 @@ listen rudp 0.0.0.0:9443 tcp 127.0.0.1:8080 accept_secure=chacha20-poly1305:/etc
 - To send client addresses, add `,proxy_v2` on A and `,accept_proxy_v2` on B.
   Add `,proxy_v2` on B as well only if the backend understands PROXY v2.
   A can consume an incoming header with `,accept_proxy_v2` on a trusted listener.
-  The peer header travels inside the authenticated stream.
+  The peer header has the same protection as the rest of the link.
 - SNI sniffing, broadcast mode, Unix sockets, builtins and raw UDP clients
   are outside the scope of these routes. Plain `udp` routes remain separate.
 
 ## Session and failure behavior
 
-A sends its first handshake only when a TCP client arrives. One A–B round trip
+In plaintext mode A sends a stream opener as soon as a TCP client arrives
+and any required incoming PROXY header is complete. Queued application bytes
+can travel with that opener. B accepts a new session only while idle. If A
+crashes with live streams, a replacement may have to wait for B's idle timeout.
+
+In encrypted mode A sends its first handshake when a TCP client arrives. One A–B round trip
 establishes keys. A can then send the first request bytes immediately, without
 waiting for a backend-ready reply. A warm session skips the handshake for
 subsequent TCP clients. No application data travels in a handshake packet.
 
 Once the last stream closes, A caches the session for 60 seconds and B for
-90 seconds. No idle heartbeats are sent. A listener accepts one authenticated
-dialer at a time. A new proven session displaces the old one and closes its
+90 seconds. No idle heartbeats are sent. Each listener has one dialer at
+a time. A new authenticated session displaces the old one and closes its
 streams. Keep UDP routing stable and avoid load balancing across replicas.
 A NAT port change, peer crash or lost shutdown packet may cause a client to
-fail before a new connection negotiates fresh keys.
+fail before a new connection starts a fresh session.
 
 A stream that fails is never restarted automatically on another session.
 After a disconnect a POST may already have taken effect. Applications that
@@ -91,16 +120,26 @@ retry operations with side effects still need their own idempotency mechanism.
 ## TR1 wire format
 
 All integers use network byte order. Datagram payloads are at most 1200 bytes.
-The protocol uses the existing key file format and libsodium primitives. It has
-its own wire format. Peers must run compatible builds.
+Both modes share stream framing and loss recovery. Plaintext omits the
+16-byte tag and keeps the same body limit, for a maximum of 1184 bytes.
+Encrypted routes retain the original TR1 format.
 
 | Packet | Fields in order |
 | --- | --- |
+| Plain opener | `TR1O`, session ID (8), packet number (8), type and body |
+| Plain traffic | `TR1P`, session ID (8), packet number (8), type and body |
 | Hello | `TR1H`, A random (32 bytes), HMAC-SHA256 (32 bytes) |
 | Challenge | `TR1S`, A random (32), B random (32), HMAC-SHA256 (32) |
 | Protected | `TR1D`, session ID (8), packet number (8), encrypted type and body, tag (16) |
 
-The pre-shared key authenticates every byte before each handshake MAC. Each
+For plaintext, A picks a random nonzero 64-bit session ID. Before receiving
+a reply, A marks sequence-zero segments as `TR1O`, including retries. Only
+these can start a session. Later traffic uses `TR1P`. Each side checks the
+source address, port, session ID and packet number. B remembers 64 retired
+IDs to ignore delayed openers. This history disappears on restart. A replayed
+opener can repeat a request, including a POST, after restart or eviction.
+
+For encrypted routes, the pre-shared key authenticates every byte before each handshake MAC. Each
 traffic key is HMAC-SHA256 with the same secret over the first 68 challenge
 bytes followed by a single direction byte, 0 for A to B or 1 for B to A.
 The session ID is the first eight bytes of B's random. B keeps one candidate for
@@ -115,14 +154,14 @@ its 4096-packet replay window. A retry keeps the stream sequence and takes a
 fresh packet number, so its ciphertext changes. Packet lengths and timing
 remain visible.
 
-| Encrypted type | Body |
+| Type | Body |
 | --- | --- |
 | 1 Segment | Stream ID (4), sequence (8), flags (1), up to 1150 bytes |
 | 2 ACK | Stream ID (4), next deliverable sequence (8), selective bitmap (8) |
 | 3 Probe | Stream ID (4), requests a fresh ACK after a blocked receive window |
 | 4 Reset | Stream ID (4), abort this stream |
 | 5 Close | Empty, best-effort session shutdown |
-| 6 Confirm | Empty, confirms a pending handshake |
+| 6 Confirm | Empty, confirms a pending encrypted handshake |
 
 A assigns increasing nonzero stream IDs. The sequence starts at zero independently
 in each direction. A's segment zero begins with a one-byte length and 0, 28 or
@@ -160,10 +199,12 @@ streams allows a lost final ACK to be sent again.
 proxy processes and a UDP relay that injects loss, reordering, duplication,
 tampering and replay. Tests check byte equality, half-close, lost final ACK,
 backpressure, server greetings, concurrent streams, restart behavior, invalid
-configurations, PROXY v2, wrong keys and IPv6 when available.
+configurations, PROXY v2, wrong keys and IPv6 when available. Plaintext
+tests also check a cold HTTP request with all replies withheld, packet loss,
+retired sessions, malformed openers and mismatches in both directions.
 
 For a latency check, insert a relay delaying each UDP direction by 50 ms.
 Use a local HTTP backend, open a fresh client TCP connection per request
 and time through receipt of the full response. Separate the first connection
 from the next 20. A warm link should need one A–B round trip for a small
-request and response on a lossless path. A cold link adds one for key setup.
+request and response on a lossless path. Only a cold encrypted link adds one for key setup.

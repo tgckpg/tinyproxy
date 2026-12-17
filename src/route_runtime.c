@@ -20,9 +20,9 @@ int validate_route(const struct route *r)
 			return -EINVAL;
 		}
 		const struct secure_config *key = server ? &o->accept_secure : &o->secure;
-		if (!key->cipher || key->cipher->id != 1 ||
+		if ((key->cipher && key->cipher->id != 1) ||
 		    (server ? o->secure.cipher : o->accept_secure.cipher)) {
-			LOG_ERROR("RUDP requires a single ChaCha20-Poly1305 key",
+			LOG_ERROR("RUDP only permits an optional ChaCha20-Poly1305 key on the UDP leg",
 				"option", _LOGV(server ? "accept_secure" : "secure"));
 			return -EINVAL;
 		}
