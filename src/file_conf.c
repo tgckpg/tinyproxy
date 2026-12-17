@@ -51,11 +51,15 @@ static bool same_listen_endpoint(
 	const struct endpoint *a,
 	const struct endpoint *b
 ) {
-	if (a->proto != b->proto) {
+	/* A RUDP listener owns its UDP port. */
+	if (a->proto != b->proto &&
+	    !(a->proto == PROTO_RUDP && b->proto == PROTO_UDP) &&
+	    !(a->proto == PROTO_UDP && b->proto == PROTO_RUDP)) {
 		return false;
 	}
 
 	switch (a->proto) {
+	case PROTO_RUDP:
 	case PROTO_TCP:
 	case PROTO_UDP:
 		return strcmp(a->host, b->host) == 0 &&
@@ -163,6 +167,11 @@ static int parse_proto(const char *s, enum endpoint_proto *out)
 {
 	if (strcmp(s, "tcp") == 0) {
 		*out = PROTO_TCP;
+		return 0;
+	}
+
+	if (strcmp(s, "rudp") == 0) {
+		*out = PROTO_RUDP;
 		return 0;
 	}
 
@@ -351,6 +360,7 @@ static int parse_endpoint(enum endpoint_proto proto, const char *s, struct endpo
 
 	switch (proto) {
 	case PROTO_TCP:
+	case PROTO_RUDP:
 	case PROTO_UDP: {
 		bool is_ipv6 = false;
 

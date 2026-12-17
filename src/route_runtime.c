@@ -10,6 +10,25 @@ int validate_route(const struct route *r)
 		return -EINVAL;
 	}
 
+	if (r->listen.proto == PROTO_RUDP || r->upstream.proto == PROTO_RUDP) {
+		const struct route_options *o = &r->opts;
+		bool server = r->listen.proto == PROTO_RUDP;
+		if ((server ? r->upstream.proto : r->listen.proto) != PROTO_TCP ||
+		    o->sni_sniff || o->broadcast_reply ||
+		    (server && o->proxy_v2 && !o->accept_proxy_v2)) {
+			LOG_ERROR("unsupported RUDP route or options", "line", _LOGV(r->line_no));
+			return -EINVAL;
+		}
+		const struct secure_config *key = server ? &o->accept_secure : &o->secure;
+		if (!key->cipher || key->cipher->id != 1 ||
+		    (server ? o->secure.cipher : o->accept_secure.cipher)) {
+			LOG_ERROR("RUDP requires a single ChaCha20-Poly1305 key",
+				"option", _LOGV(server ? "accept_secure" : "secure"));
+			return -EINVAL;
+		}
+		return 0;
+	}
+
 	if (!endpoint_is_listenable(&r->listen)) {
 		LOG_ERROR("route listen endpoint is not listenable",
 			"line", _LOGV(r->line_no),

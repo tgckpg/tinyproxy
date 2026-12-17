@@ -14,7 +14,7 @@ CFLAGS += -ffile-prefix-map=$(SRC_DIR)/=
 
 all: $(BIN)
 
-$(BIN): $(SRC) $(LIBEVENT_DEPS)
+$(BIN): $(SRC) $(wildcard $(SRC_DIR)/*.h) $(LIBEVENT_DEPS)
 	mkdir -p $(BIN_DIR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $(SRC) $(LDFLAGS) $(LDLIBS)
 
@@ -25,7 +25,10 @@ else
 	$(STRIP) $(BIN)
 endif
 
-test: $(BIN)
+test-rudp: $(BIN)
+	TINYPROXY_BIN="$(BIN)" python3 -m unittest -v tests.test_rudp
+
+test: $(BIN) test-rudp
 	$(TEST_FLAGS) python3 -m tests.run_tests $(BIN)
 
 clean: clean-man
@@ -40,4 +43,4 @@ install: install-man $(BIN)
 uninstall: uninstall-man $(BIN)
 	rm -f /usr/local/bin/tinyproxy
 
-.PHONY: all clean distclean test strip install uninstall
+.PHONY: all clean distclean test test-rudp strip install uninstall

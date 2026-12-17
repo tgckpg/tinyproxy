@@ -32,12 +32,12 @@ accept_proxy_v2
 	clients without a header are rejected. Default: false.
 
 secure=chacha20-poly1305:KEY_FILE
-	Protect the outgoing TCP connection to a tinyproxy peer. Both directions
+	Protect the outgoing TCP or RUDP connection to a tinyproxy peer. Both directions
 	are encrypted and authenticated, including the optional proxy_v2 header.
 	The peer must enable accept_secure with the same suite and key. Default: off.
 
 accept_secure=chacha20-poly1305:KEY_FILE
-	Require an authenticated tinyproxy connection on this TCP listener.
+	Require an authenticated tinyproxy connection on this TCP or RUDP listener.
 	If the sender uses proxy_v2, enable accept_proxy_v2 here. The two peers
 	must agree on PROXY mode. Each handshake uses connect_timeout seconds.
 	Plain connections and incorrect keys are rejected. Default: off.
@@ -108,6 +108,13 @@ tcp [ADDR]:PORT
 
 udp [ADDR]:PORT
 	Support IPv4, IPv6
+
+rudp [ADDR]:PORT
+	Experimental encrypted UDP link between two tinyproxy peers.
+	Use tcp to rudp with secure on the dialer and rudp to tcp with
+	accept_secure on the listener. Use a dedicated key and UDP port
+	for each pair. A new authenticated dialer replaces the old one.
+	Both endpoints support IPv4 and IPv6.
 
 unix /tmp/backend.sock
 	Unix sock

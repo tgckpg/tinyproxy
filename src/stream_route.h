@@ -19,6 +19,7 @@ struct stream_route_ctx {
 	struct worker_pool *worker_pool;
 	const struct route *route;
 	struct evconnlistener *listener;
+	struct rudp_route *rudp;
 };
 
 typedef struct conn_s {

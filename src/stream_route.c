@@ -8,6 +8,7 @@
 #include "worker.h"
 #include "route.h"
 #include "stream_listener.h"
+#include "rudp.h"
 #include "stream_sniff.h"
 
 int start_stream_route(
@@ -25,13 +26,20 @@ int start_stream_route(
 	ctx->worker_pool = wpool;
 	ctx->route = r;
 
-	rc = bind_stream_listener(ctx);
+	if (r->listen.proto == PROTO_RUDP || r->upstream.proto == PROTO_RUDP) {
+		rc = rudp_start(ctx);
+		if (rc != 0)
+			return rc;
+	}
+	rc = r->listen.proto == PROTO_RUDP ? 0 : bind_stream_listener(ctx);
 	if (rc != 0) {
+		stop_stream_route_listener(ctx);
 		memset(ctx, 0, sizeof(*ctx));
 		return rc;
 	}
 
-	evconnlistener_set_error_cb(ctx->listener, accept_error_cb);
+	if (ctx->listener)
+		evconnlistener_set_error_cb(ctx->listener, accept_error_cb);
 
 	route_options_str(&r->opts, opts, sizeof(opts));
 
@@ -95,6 +103,7 @@ static void stop_unix_stream_route(struct stream_route_ctx *ctx)
 
 void stop_stream_route_listener(struct stream_route_ctx *ctx)
 {
+	rudp_stop(ctx);
 	if (ctx->listener) {
 		evconnlistener_free(ctx->listener);
 		ctx->listener = NULL;

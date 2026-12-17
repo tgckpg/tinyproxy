@@ -28,6 +28,19 @@ The link adds about one round trip for authentication and 18 bytes per
 record of up to 16384 payload bytes. An intermediary terminating a protected
 link sees the plaintext. The protocol has no forward secrecy.
 
+# RUDP
+
+The experimental rudp endpoint connects two tinyproxy instances over UDP.
+One authenticated handshake establishes directional ChaCha20-Poly1305
+keys. Multiple independent TCP streams share the route. Each stream has
+ordered delivery, selective acknowledgements and bidirectional half-close.
+Every retransmission uses a fresh packet number. A route has one peer.
+A new session closes existing streams. There is no forward secrecy.
+
+The dialer retains idle keys for 60 seconds without sending keepalives.
+The listener allows a further 30 seconds. Processing runs on the main
+event loop. See docs/rudp.md for configuration and protocol limits.
+
 # UDP
 
 UDP routes listen for datagrams and forward them to the configured upstream.
@@ -61,8 +74,8 @@ This is useful when the upstream server needs to know the original client addres
 For TCP routes, tinyproxy writes one Proxy Protocol v2 header before forwarding the client stream.
 
 With `accept_proxy_v2`, the TCP listener first requires and consumes an incoming
-v2 header. The received client and destination addresses are used for logging,
-`builtin client_addr`, and any new upstream `proxy_v2` header. Remaining client
+v2 header. The received client and destination addresses are used for
+logging, `builtin client_addr`, and any new upstream `proxy_v2` header. Remaining client
 bytes are forwarded unchanged. Configure `accept_proxy_v2,proxy_v2` to relay
 the connection information across two proxy hops. Restrict the incoming
 listener to trusted senders. Without `accept_secure` the header is unauthenticated.

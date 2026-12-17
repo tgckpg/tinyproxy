@@ -18,11 +18,13 @@ int endpoint_to_string(const struct endpoint *ep, char *buf, size_t buf_len)
 
 	switch (ep->kind) {
 	case ENDPOINT_INET:
-		snprintf(buf, buf_len, "%s:%u", ep->host, ep->port);
+		snprintf(buf, buf_len, "%s%s:%u", ep->proto == PROTO_RUDP ? "rudp://" : "",
+			ep->host, ep->port);
 		return 0;
 
 	case ENDPOINT_INET6:
-		snprintf(buf, buf_len, "[%s]:%u", ep->host, ep->port);
+		snprintf(buf, buf_len, "%s[%s]:%u", ep->proto == PROTO_RUDP ? "rudp://" : "",
+			ep->host, ep->port);
 		return 0;
 
 	case ENDPOINT_UNIX:
@@ -94,6 +96,7 @@ bool endpoint_is_stream(const struct endpoint *ep)
 	}
 
 	switch (ep->proto) {
+	case PROTO_RUDP:
 	case PROTO_TCP:
 	case PROTO_UNIX_STREAM:
 		return true;

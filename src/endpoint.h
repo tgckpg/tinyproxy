@@ -8,6 +8,7 @@
 
 enum endpoint_proto {
 	PROTO_TCP,
+	PROTO_RUDP,
 	PROTO_UDP,
 	PROTO_UNIX_STREAM,
 	PROTO_UNIX_DGRAM,

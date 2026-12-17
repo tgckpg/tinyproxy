@@ -8,6 +8,7 @@
 #include "bind.h"
 #include "worker_pool.h"
 #include "stream_listener.h"
+#include "rudp.h"
 #include "stream_conn.h"
 
 static void accept_cb(
@@ -31,6 +32,10 @@ static void accept_cb(
 		return;
 	}
 
+	if (ctx->rudp) {
+		rudp_accept_tcp(ctx->rudp, client_fd);
+		return;
+	}
 	w = worker_pool_next(ctx->worker_pool);
 	if (!w) {
 		LOG_ERROR("no worker available", "socklen", _LOGV(socklen));

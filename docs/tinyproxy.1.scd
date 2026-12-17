@@ -15,6 +15,7 @@ tinyproxy forwards TCP and UDP traffic between endpoints.
 Supported endpoint types:
 - TCP
 - UDP
+- RUDP (experimental encrypted TCP relay over UDP)
 - UNIX stream sockets
 - UNIX datagram sockets
 - file backends
@@ -63,6 +64,7 @@ Each route uses the following syntax:
 Supported protocols:
 - tcp
 - udp
+- rudp
 - unix
 - unix-dgram
 - file
