@@ -205,7 +205,8 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 		try:
 			writer.write(b"request")
 			self.assertEqual(await asyncio.wait_for(reader.read(1), 4), b"")
-		except ConnectionResetError:
+		except (ConnectionResetError, BrokenPipeError):
+			# Rejection can race the write. asyncio may report EPIPE on read.
 			pass
 		finally:
 			writer.close()
