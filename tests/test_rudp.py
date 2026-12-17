@@ -201,15 +201,21 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 				writer.close()
 
 	async def expect_closed(self):
-		reader, writer = await asyncio.open_connection(HOST, FRONT)
+		# A fast rejection can reset the socket while open_connection()
+		# is setting TCP_NODELAY. Use the socket directly for this probe.
+		loop = asyncio.get_running_loop()
+
+		async def probe():
+			with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+				sock.setblocking(False)
+				await loop.sock_connect(sock, (HOST, FRONT))
+				await loop.sock_sendall(sock, b"request")
+				self.assertEqual(await loop.sock_recv(sock, 1), b"")
+
 		try:
-			writer.write(b"request")
-			self.assertEqual(await asyncio.wait_for(reader.read(1), 4), b"")
+			await asyncio.wait_for(probe(), 4)
 		except (ConnectionResetError, BrokenPipeError):
-			# Rejection can race the write. asyncio may report EPIPE on read.
 			pass
-		finally:
-			writer.close()
 
 	async def test_reject_wrong_identity_and_mode(self):
 		connected = asyncio.Event()
@@ -226,8 +232,10 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 				(self.listener(), self.dialer() + ",proxy_v2"),
 				(self.listener() + ",accept_proxy_v2", self.dialer()),
 			]:
-				async with self.proxy(listener), self.proxy(dialer):
-					await self.expect_closed()
+				with self.subTest(listener=listener, dialer=dialer):
+					connected.clear()
+					async with self.proxy(listener), self.proxy(dialer):
+						await self.expect_closed()
 					self.assertFalse(connected.is_set())
 
 	async def test_recover_after_handshake_timeout_and_refused_backend(self):
