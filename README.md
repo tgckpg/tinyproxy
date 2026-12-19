@@ -9,13 +9,6 @@ An L4 proxy designed to act as a tiny transparent shim.
 3. Be performant and explicit.
 4. Run in the foreground.
 
-## Reliable UDP between two tinyproxy instances
-
-The experimental [RUDP transport](docs/rudp.md) carries independent TCP
-streams over a UDP route between two peers. Omit both key options for
-plaintext on a trusted link. Use `secure` on the dialer and `accept_secure`
-on the listener for authenticated encryption. The modes must match.
-
 ## Configuration
 
 Configuration is line-based:
@@ -81,11 +74,17 @@ listen tcp 10.0.0.2:9443 tcp 127.0.0.1:443 accept_secure=chacha20-poly1305:/etc/
 See [key generation, a local test and the wire format](docs/secure-stream.md).
 Use a different key per link. The protocol has no forward secrecy.
 
+## Reliable UDP between two tinyproxy instances
+
+The experimental [RUDP transport](docs/rudp.md) carries independent TCP
+streams over a UDP route between two peers. Omit both key options for
+plaintext on a trusted link. Use `secure` on the dialer and `accept_secure`
+on the listener for authenticated encryption. The modes must match.
+
 ## Non-goals
 
 - TLS termination
 - HTTP routing
-- retries
 - load balancing
 - service discovery
 - QUIC awareness (just forward 443 udp)

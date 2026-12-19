@@ -144,7 +144,9 @@ int rudp_ack(struct rudp_flow *f, uint64_t base, uint64_t mask)
 	uint64_t now = rudp_now(f->r);
 	unsigned int newer = 0;
 	/* Descending order counts distinct, newly acknowledged segments
-	 * above each gap. Duplicated ACKs cannot trigger fast retransmit. */
+	 * above each gap. Later ACKs can still describe the original loss
+	 * while a retry is in flight. Once retried, leave the segment's
+	 * deadline to the backoff timer so ACKs cannot exhaust its retries. */
 	for (uint64_t seq = f->next_tx; seq > f->base;) {
 		--seq;
 		unsigned int i = seq % RUDP_SLOTS;
@@ -156,7 +158,7 @@ int rudp_ack(struct rudp_flow *f, uint64_t base, uint64_t mask)
 			free(s);
 			f->tx[i] = NULL;
 			++newer;
-		} else if (newer && (s->gaps += newer) >= 3) {
+		} else if (!s->retries && newer && (s->gaps += newer) >= 3) {
 			s->due = now;
 		}
 	}

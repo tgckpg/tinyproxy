@@ -177,10 +177,11 @@ streams allows a lost final ACK to be sent again.
   the ACK's base sequence. A selective ACK releases the sender's copy. Only
   advancing the base grants more receive space. TCP backpressure can therefore
   stop one stream while other streams make progress.
-- Three newly acknowledged higher segments trigger fast retransmission.
-  Timers use smoothed RTT and variation, skip ambiguous samples, and back off
-  after loss. A segment gets at most 12 retries. The stream deadline may
-  expire sooner.
+- Three newly acknowledged higher segments trigger one fast retransmission
+  of a missing segment. After its first retry, only a timeout can trigger
+  another retry. Timers use smoothed RTT and variation, skip ambiguous
+  samples, and back off after loss. A segment gets at most 12 retries.
+  The stream deadline may expire sooner.
 - The send queue rotates among streams. Each direction starts with a shared
   10-segment congestion window, grows to at most 256 and cuts the window on
   loss. New data and retries share a burst limit. The controller is experimental.

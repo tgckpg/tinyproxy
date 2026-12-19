@@ -139,6 +139,48 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 			await asyncio.gather(*(self.exchange(os.urandom(32768 + i)) for i in range(24)))
 			self.assertEqual(os.pread(log.fileno(), 65536, 0).count(b"RUDP link established"), 1)
 
+	async def test_one_fast_retry_per_missing_segment(self):
+		relay = await self.relay()
+		loop = asyncio.get_running_loop()
+		attempts = 0
+		queued = []
+		released = False
+
+		def release(data, dest):
+			nonlocal released
+			released = True
+			relay.transport.sendto(data, dest)
+
+		def reorder(data, dest, server):
+			nonlocal attempts
+			# Plain frames expose the segment sequence at bytes 25..32.
+			if server or released or data[20] != 1:
+				return False
+			seq = int.from_bytes(data[25:33], "big")
+			if seq == 1:
+				attempts += 1
+				if attempts == 1:
+					return True  # Lose the first data segment after OPEN.
+				if attempts == 2:
+					# ACKs for 2..4 triggered the fast retry. Let 5..7
+					# arrive ahead of it, reporting the very same gap.
+					for packet in queued:
+						relay.transport.sendto(packet, dest)
+					# Hold the retry for less than the 100 ms minimum
+					# backoff. Count only attempts before its release.
+					loop.call_later(0.020, release, data, dest)
+				return True
+			if seq >= 5 and attempts < 2:
+				queued.append(data)
+				return True
+			return False
+
+		relay.hook = reorder
+		server = await asyncio.start_server(self.echo, HOST, BACK)
+		async with server, self.proxy(self.listener(None)), self.proxy(self.dialer(RELAY, None)):
+			await self.exchange(os.urandom(8 * 1150))
+			self.assertEqual(attempts, 2)
+
 	async def test_blocked_stream_does_not_stop_other_clients(self):
 		blocked = asyncio.Event()
 		release = asyncio.Event()
