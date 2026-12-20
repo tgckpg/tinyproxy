@@ -7,7 +7,9 @@ from pathlib import Path
 from .support import LISTEN_HOST as HOST, run_tinyproxy_with_conf
 from .test_accept_proxy_v2 import header
 
-FRONT, LINK, BACK = 31310, 31311, 41310
+# Keep proxy listeners outside the usual ephemeral port range. Python
+# listeners bind to port 0 so prior tests cannot occupy their ports.
+FRONT, LINK = 31310, 31311
 ALGORITHM = "chacha20-poly1305"
 
 
@@ -44,11 +46,12 @@ async def test_secure_proxy_roundtrip():
 		finally:
 			writer.close()
 
-	server = await asyncio.start_server(backend, HOST, BACK)
+	server = await asyncio.start_server(backend, HOST, 0)
+	back = server.sockets[0].getsockname()[1]
 	conf = (
 		f"listen tcp {HOST}:{FRONT} tcp {HOST}:{LINK} accept_proxy_v2,proxy_v2,secure=@key\n"
 		f"listen tcp {HOST}:{LINK} tcp {HOST}:{LINK+1} accept_secure=@key,accept_proxy_v2,proxy_v2,secure=@key\n"
-		f"listen tcp {HOST}:{LINK+1} tcp {HOST}:{BACK} accept_secure=@key,accept_proxy_v2,proxy_v2\n"
+		f"listen tcp {HOST}:{LINK+1} tcp {HOST}:{back} accept_secure=@key,accept_proxy_v2,proxy_v2\n"
 	)
 	async with server, routes(conf):
 		reader, writer = await asyncio.open_connection(HOST, FRONT)
@@ -119,7 +122,7 @@ async def test_secure_reject_bad_config():
 			if contents:
 				key.write_bytes(contents)
 			proc = await asyncio.create_subprocess_exec(
-				os.environ["TINYPROXY_BIN"], "-L", f"tcp {HOST}:{FRONT} tcp {HOST}:{BACK} {opts}",
+				os.environ["TINYPROXY_BIN"], "-L", f"tcp {HOST}:{FRONT} tcp {HOST}:{LINK} {opts}",
 				stderr=asyncio.subprocess.PIPE)
 			try:
 				_, err = await asyncio.wait_for(proc.communicate(), 3)
@@ -141,18 +144,21 @@ async def test_secure_wrong_key():
 	with tempfile.TemporaryDirectory() as tmp:
 		other = Path(tmp) / "other.key"
 		other.write_text(os.urandom(32).hex())
+		seen = asyncio.Queue()
+		server = await asyncio.start_server(lambda r, w: seen.put_nowait(w), HOST, 0)
+		back = server.sockets[0].getsockname()[1]
 		conf = (
 			f"listen tcp {HOST}:{FRONT} tcp {HOST}:{LINK} secure={ALGORITHM}:{other}\n"
-			f"listen tcp {HOST}:{LINK} tcp {HOST}:{BACK} accept_secure=@key\n"
+			f"listen tcp {HOST}:{LINK} tcp {HOST}:{back} accept_secure=@key\n"
 		)
-		seen = asyncio.Queue()
-		server = await asyncio.start_server(lambda r, w: seen.put_nowait(w), HOST, BACK)
 		async with server, routes(conf):
 			reader, writer = await asyncio.open_connection(HOST, FRONT)
-			writer.write(b"invalid key")
-			await closed(reader)
-			writer.close()
-			assert seen.empty(), "server dialled a backend with an unauthenticated key"
+			try:
+				writer.write(b"invalid key")
+				await closed(reader)
+				assert seen.empty(), "server dialled a backend with an unauthenticated key"
+			finally:
+				writer.close()
 
 
 async def test_secure_setup_deadline():
@@ -171,15 +177,22 @@ async def test_secure_wire():
 	# Relay the actual wire bytes between two instances, without relying on
 	# the C codec to tell us whether corrupted data was forwarded.
 	links, backends = asyncio.Queue(), asyncio.Queue()
-	tap = await asyncio.start_server(lambda r, w: links.put_nowait((r, w)), HOST, LINK)
-	server = await asyncio.start_server(lambda r, w: backends.put_nowait((r, w)), HOST, BACK)
-	conf = (
-		f"listen tcp {HOST}:{FRONT} tcp {HOST}:{LINK} secure=@key\n"
-		f"listen tcp {HOST}:{LINK+1} tcp {HOST}:{BACK} accept_secure=@key\n"
-		f"listen tcp {HOST}:{FRONT-1} tcp {HOST}:{LINK} secure=@key,proxy_v2\n"
-		f"listen tcp {HOST}:{LINK+2} tcp {HOST}:{BACK} accept_secure=@key,accept_proxy_v2\n"
-	)
+	async with (
+		await asyncio.start_server(lambda r, w: links.put_nowait((r, w)), HOST, 0) as tap,
+		await asyncio.start_server(lambda r, w: backends.put_nowait((r, w)), HOST, 0) as server,
+	):
+		tap_port = tap.sockets[0].getsockname()[1]
+		back = server.sockets[0].getsockname()[1]
+		conf = (
+			f"listen tcp {HOST}:{FRONT} tcp {HOST}:{tap_port} secure=@key\n"
+			f"listen tcp {HOST}:{LINK+1} tcp {HOST}:{back} accept_secure=@key\n"
+			f"listen tcp {HOST}:{FRONT-1} tcp {HOST}:{tap_port} secure=@key,proxy_v2\n"
+			f"listen tcp {HOST}:{LINK+2} tcp {HOST}:{back} accept_secure=@key,accept_proxy_v2\n"
+		)
+		await check_secure_wire(links, backends, conf)
 
+
+async def check_secure_wire(links, backends, conf):
 	async def record(reader):
 		length = await asyncio.wait_for(reader.readexactly(2), 3)
 		return length + await asyncio.wait_for(reader.readexactly(int.from_bytes(length, "big") + 16), 3)
@@ -192,7 +205,7 @@ async def test_secure_wire():
 		await writer.drain()
 
 	# Probe the accepting route only, so readiness checks never enter the tap.
-	async with tap, server, routes(conf, LINK+1):
+	async with routes(conf, LINK+1):
 		for attack in ("proxy", "tamper", "reverse", "duplicate", "reorder", "truncate", "replay"):
 			proxy = attack == "proxy"
 			client, cw = await asyncio.open_connection(HOST, FRONT-1 if proxy else FRONT)
