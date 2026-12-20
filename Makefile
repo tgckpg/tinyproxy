@@ -26,7 +26,7 @@ else
 endif
 
 test-rudp: $(BIN)
-	TINYPROXY_BIN="$(BIN)" python3 -m unittest -v tests.test_rudp
+	TINYPROXY_BIN="$(BIN)" python3 -m unittest -v tests.test_rudp tests.test_rudp_push
 
 test: $(BIN) test-rudp
 	$(TEST_FLAGS) python3 -m tests.run_tests $(BIN)

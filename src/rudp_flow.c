@@ -31,6 +31,8 @@ void rudp_destroy(struct rudp_flow *f, bool notify)
 	}
 	if (f->timer)
 		event_free(f->timer);
+	if (f->ack_timer)
+		event_free(f->ack_timer);
 	if (f->deadline)
 		event_free(f->deadline);
 	free(f);
@@ -139,6 +141,13 @@ static void tcp_write(struct bufferevent *bev, void *arg)
 	rudp_finish(f);
 }
 
+static void ack_timeout(evutil_socket_t fd, short events, void *arg)
+{
+	(void)fd;
+	(void)events;
+	rudp_send_ack(arg);
+}
+
 static struct rudp_flow *create(struct rudp_route *r, uint32_t id, evutil_socket_t fd)
 {
 	struct rudp_flow *f = r->count < RUDP_FLOW_LIMIT ? calloc(1, sizeof(*f)) : NULL;
@@ -156,9 +165,10 @@ static struct rudp_flow *create(struct rudp_route *r, uint32_t id, evutil_socket
 	if (!f->tcp && fd != EVUTIL_INVALID_SOCKET)
 		evutil_closesocket(fd);
 	f->timer = evtimer_new(r->base, rudp_retry, f);
+	f->ack_timer = evtimer_new(r->base, ack_timeout, f);
 	f->deadline = evtimer_new(r->base, expire, f);
 	struct timeval tv = { .tv_sec = r->route->opts.connect_timeout_sec };
-	if (!f->tcp || !f->deadline || !f->timer || evtimer_add(f->deadline, &tv))
+	if (!f->tcp || !f->deadline || !f->ack_timer || !f->timer || evtimer_add(f->deadline, &tv))
 		goto fail;
 	bufferevent_setwatermark(f->tcp, EV_READ, 1, STREAM_READ_HIGH_WATER);
 	bufferevent_setcb(f->tcp, tcp_read, tcp_write, tcp_event, f);
@@ -263,9 +273,11 @@ int rudp_fill(struct rudp_flow *f, unsigned char *p)
 int rudp_drain(struct rudp_flow *f)
 {
 	struct evbuffer *out = bufferevent_get_output(f->tcp);
-	while ((f->mask & 1) && evbuffer_get_length(out) < STREAM_READ_HIGH_WATER) {
-		unsigned i = f->next_rx % RUDP_SLOTS;
-		struct segment *s = f->rx[i];
+	while (f->next_rx < f->rx_end && evbuffer_get_length(out) < STREAM_READ_HIGH_WATER) {
+		unsigned i = f->next_rx % f->rx.size;
+		struct segment *s = f->rx.slots[i];
+		if (!s)
+			break;
 		unsigned char *p = s->bytes + SEG_HEADER;
 		size_t n = s->len - SEG_HEADER;
 		if (f->received_fin || f->next_rx == UINT64_MAX)
@@ -284,8 +296,8 @@ int rudp_drain(struct rudp_flow *f)
 			return -1;
 		f->received_fin = (s->bytes[12] & SEG_FIN) != 0;
 		free(s);
-		f->rx[i] = NULL;
-		f->mask >>= 1;
+		f->rx.slots[i] = NULL;
+		--f->r->buffered;
 		++f->next_rx;
 		rudp_progress(f);
 	}
@@ -297,24 +309,32 @@ static int accept_segment(struct rudp_flow *f, const unsigned char *p, size_t n)
 	uint64_t seq = get64(p + 4);
 	if (seq < f->next_rx || seq - f->next_rx >= RUDP_SLOTS)
 		return 0;
-	unsigned i = seq % RUDP_SLOTS;
-	if (f->rx[i])
+	/* Always allow the missing head through to drain a full queue. */
+	if (f->r->buffered >= RUDP_RX_LIMIT && (seq != f->next_rx ||
+	    evbuffer_get_length(bufferevent_get_output(f->tcp)) >= STREAM_READ_HIGH_WATER))
 		return 0;
-	if (f->received_fin || (p[12] & ~SEG_FIN))
+	if (seq == UINT64_MAX || f->received_fin || (p[12] & ~SEG_FIN) ||
+	    rudp_reserve(&f->rx, f->next_rx, seq))
 		return -1;
+	unsigned i = seq % f->rx.size;
+	if (f->rx.slots[i])
+		return 0;
 	struct segment *s = malloc(sizeof(*s) + n);
 	if (!s)
 		return -1;
 	s->len = n;
 	memcpy(s->bytes, p, n);
-	f->rx[i] = s;
-	f->mask |= UINT64_C(1) << (seq - f->next_rx);
+	f->rx.slots[i] = s;
+	++f->r->buffered;
+	if (seq >= f->rx_end)
+		f->rx_end = seq + 1;
 	return rudp_drain(f);
 }
 
 void rudp_dispatch(struct rudp_route *r, enum packet_kind kind, const unsigned char *p, size_t n)
 {
-	if ((kind == PK_SEGMENT && n < SEG_HEADER) || (kind == PK_ACK && n != 20) ||
+	if ((kind == PK_SEGMENT && n < SEG_HEADER) || (kind == PK_ACK &&
+	    (n < 20 || n > 12 + RUDP_SLOTS / 8 || (n - 12) % 8)) ||
 	    ((kind == PK_PROBE || kind == PK_RESET) && n != 4))
 		return;
 	uint32_t id;
@@ -350,12 +370,30 @@ void rudp_dispatch(struct rudp_route *r, enum packet_kind kind, const unsigned c
 		return;
 	}
 	if (kind == PK_ACK) {
-		if (rudp_ack(f, get64(p + 4), get64(p + 12)))
+		if (rudp_ack(f, get64(p + 4), p + 12, n - 12))
 			goto fail;
 	} else {
-		if (kind == PK_SEGMENT && accept_segment(f, p, n))
-			goto fail;
-		rudp_send_ack(f);
+		uint64_t old = f->next_rx;
+		if (kind == PK_SEGMENT) {
+			if (accept_segment(f, p, n))
+				goto fail;
+			/* Old TR1 peers ignore this type. Repeat the offer for loss
+			 * tolerance, without introducing a handshake round trip. */
+			if (r->path.offers < 3) {
+				++r->path.offers;
+				rudp_emit(r, PK_WINDOW, NULL, 0);
+			}
+		}
+		/* ACK gaps, duplicates, probes, window updates and FIN immediately.
+		 * For sustained in-order traffic, ACK every four packets or 2 ms. */
+		if (old < 8 || f->next_rx - old != 1 || f->next_rx != f->rx_end ||
+		    f->received_fin || ++f->ack_pending >= 4) {
+			rudp_send_ack(f);
+		} else if (f->ack_pending == 1) {
+			struct timeval tv = { .tv_usec = 2000 };
+			if (evtimer_add(f->ack_timer, &tv))
+				rudp_send_ack(f);
+		}
 	}
 	rudp_finish(f);
 	return;

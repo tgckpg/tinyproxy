@@ -12,10 +12,13 @@
 #define RUDP_BUCKETS 256
 #define RUDP_HISTORY 4096
 #define RUDP_FLOW_LIMIT 4096
-#define RUDP_SLOTS 64
+#define RUDP_LEGACY_SLOTS 64
+#define RUDP_SLOTS 2048
+#define RUDP_MAX_CWND 4096
+#define RUDP_RX_LIMIT 16384 /* queued out-of-order or TCP-blocked segments per route */
 #define RUDP_RETIRED 64
 
-enum packet_kind { PK_SEGMENT = 1, PK_ACK, PK_PROBE, PK_RESET, PK_CLOSE, PK_CONFIRM };
+enum packet_kind { PK_SEGMENT = 1, PK_ACK, PK_PROBE, PK_RESET, PK_CLOSE, PK_CONFIRM, PK_WINDOW };
 
 struct rudp_keys {
 	unsigned char tx[32], rx[32], id[8];
@@ -35,7 +38,8 @@ struct rudp_path {
 	unsigned int cwnd, threshold, credit, flight;
 	unsigned int srtt, variation, rto;
 	uint64_t recovery_until, paced_at;
-	unsigned int burst;
+	unsigned int burst, offers;
+	bool wide;
 };
 
 struct rudp_route {
@@ -57,7 +61,7 @@ struct rudp_route {
 	struct { uint32_t id; uint64_t end; } closed[RUDP_HISTORY];
 	struct rudp_path path;
 	struct rudp_flow *flows[RUDP_BUCKETS], *head, *tail;
-	unsigned int count;
+	unsigned int count, buffered;
 	uint32_t last_id;
 };
 

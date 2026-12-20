@@ -20,6 +20,7 @@ class Relay(asyncio.DatagramProtocol):
 		self.transport = transport
 		self.client = None
 		self.drop = False
+		self.capture = True
 		self.clients = []
 		self.replies = []
 		self.hook = None
@@ -33,7 +34,8 @@ class Relay(asyncio.DatagramProtocol):
 			self.client = addr
 			dest = (HOST, LINK)
 		server = addr == (HOST, LINK)
-		(self.replies if server else self.clients).append(data)
+		if self.capture:
+			(self.replies if server else self.clients).append(data)
 		if self.hook and self.hook(data, dest, server):
 			return
 		self.count += 1
@@ -51,7 +53,7 @@ class Relay(asyncio.DatagramProtocol):
 
 
 @unittest.skipUnless(hasattr(os, "pread"), "requires POSIX subprocess logging")
-class ReliableUDP(unittest.IsolatedAsyncioTestCase):
+class RUDPTestCase(unittest.IsolatedAsyncioTestCase):
 	@classmethod
 	def setUpClass(cls):
 		tmp = tempfile.TemporaryDirectory()
@@ -119,6 +121,8 @@ class ReliableUDP(unittest.IsolatedAsyncioTestCase):
 		self.addCleanup(transport.close)
 		return relay
 
+
+class ReliableUDP(RUDPTestCase):
 	async def test_loss_multiplex_and_half_close(self):
 		await self.check_loss("link")
 

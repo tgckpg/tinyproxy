@@ -122,7 +122,8 @@ retry operations with side effects still need their own idempotency mechanism.
 All integers use network byte order. Datagram payloads are at most 1200 bytes.
 Both modes share stream framing and loss recovery. Plaintext omits the
 16-byte tag and keeps the same body limit, for a maximum of 1184 bytes.
-Encrypted routes retain the original TR1 format.
+The TR1 handshake and segment format are unchanged. Upgrade both endpoints
+to enable the larger window. Existing route options and keys still work.
 
 | Packet | Fields in order |
 | --- | --- |
@@ -157,11 +158,12 @@ remain visible.
 | Type | Body |
 | --- | --- |
 | 1 Segment | Stream ID (4), sequence (8), flags (1), up to 1150 bytes |
-| 2 ACK | Stream ID (4), next deliverable sequence (8), selective bitmap (8) |
+| 2 ACK | Stream ID (4), next deliverable sequence (8), selective bitmap (1–32 words of 8 bytes) |
 | 3 Probe | Stream ID (4), requests a fresh ACK after a blocked receive window |
 | 4 Reset | Stream ID (4), abort this stream |
 | 5 Close | Empty, best-effort session shutdown |
 | 6 Confirm | Empty, confirms a pending encrypted handshake |
+| 7 Window | Empty, advertises support for 2048 receive slots and extended ACKs |
 
 A assigns increasing nonzero stream IDs. The sequence starts at zero independently
 in each direction. A's segment zero begins with a one-byte length and 0, 28 or
@@ -173,22 +175,41 @@ streams allows a lost final ACK to be sent again.
 
 ## Sequencing and limits
 
-- Each direction holds up to 64 segments per stream. Bitmap bit 0 describes
-  the ACK's base sequence. A selective ACK releases the sender's copy. Only
-  advancing the base grants more receive space. TCP backpressure can therefore
-  stop one stream while other streams make progress.
+- Every session starts with the original 64 slots per stream and direction.
+  Each receiver sends a Window packet on each of its first three incoming
+  stream segments. This adds no round trip. Receipt allows the sender to
+  use up to 2048 slots on all streams in that direction. Older TR1 peers
+  ignore Window. If all offers are lost, the sender stays at 64 slots
+  until the next session. The two directions upgrade independently.
+- The ACK body stays at 20 bytes for in-order traffic. Bit 0 of the first
+  word describes the base. Bit j of word i describes base + 64*i + j,
+  starting with the least significant bit of each network-order word.
+  Trailing zero words can be omitted. A receiver appends words only if a
+  segment at offset 64 or higher is buffered, which a legacy sender cannot
+  transmit. Selective ACKs release sender copies. Only advancing the base
+  grants more receive space. A blocked TCP leg holds back its own stream.
+- In-order bulk ACKs are batched every four segments or 2 ms. Openers,
+  gaps, duplicates, FIN, probes and TCP window updates get immediate ACKs.
+  Rings grow on demand. Each route buffers up to 16384 out-of-order or
+  TCP-blocked segments across all streams, in addition to TCP buffers.
+  The UDP socket requests 2 MiB per direction, subject to OS limits.
 - Three newly acknowledged higher segments trigger one fast retransmission
   of a missing segment. After its first retry, only a timeout can trigger
   another retry. Timers use smoothed RTT and variation, skip ambiguous
-  samples, and back off after loss. A segment gets at most 12 retries.
+  samples, and back off after loss. The timeout floor is 100 ms, with at
+  least 50 ms of slack above the smoothed RTT in normal operation. A
+  segment gets at most 12 retries.
   The stream deadline may expire sooner.
-- The send queue rotates among streams. Each direction starts with a shared
-  10-segment congestion window, grows to at most 256 and cuts the window on
-  loss. New data and retries share a burst limit. The controller is experimental.
-- At 100 ms RTT the 64 × 1150-byte window bounds one full-size stream at about
-  5.9 Mbit/s before losses. The aggregate 256-segment ceiling is about
-  23.6 Mbit/s at that RTT. This design favors short exchanges. Measure bulk
-  throughput, CPU and loss on the actual route before switching traffic.
+- The shared congestion window starts at 10 segments in each direction.
+  The cap rises from 256 to 4096 after a Window offer. Fast loss recovery
+  retains 70% of the window, while a timeout reduces it to two segments.
+  The controller cuts the window at most once per recovery interval.
+  Round-robin scheduling and pacing apply across streams. New segments and
+  retries share a burst cap of 128 per millisecond (64 before an offer).
+- At 100 ms RTT the new window limits alone allow at most 188.4 Mbit/s
+  for a single stream and 376.8 Mbit/s across the route, versus 5.9 and
+  23.6 Mbit/s with legacy limits. These are bounds for full segments.
+  Actual throughput depends on loss, CPU, buffers, pacing and the TCP legs.
 - The main libevent loop owns the UDP socket, stream state and TCP legs.
   Increasing `-w` does not parallelize this transport. Each route allows up
   to 4096 active streams. Size file descriptor and memory limits accordingly.
@@ -203,6 +224,27 @@ backpressure, server greetings, concurrent streams, restart behavior, invalid
 configurations, PROXY v2, wrong keys and IPv6 when available. Plaintext
 tests also check a cold HTTP request with all replies withheld, packet loss,
 retired sessions, malformed openers and mismatches in both directions.
+
+The registry simulator uses two encrypted proxies with PROXY v2, a
+loopback UDP delay relay and an HTTP/1.1 backend. It exercises POST,
+PATCH and digest-checked PUT over each persistent connection, with one
+large layer and five concurrent layers, including a run with three injected
+drops. It requires neither a Docker daemon nor registry credentials. It
+does not simulate compression, TLS, registry storage or rate limiting.
+
+To compare builds, run this from the patched tree for each binary. Times
+include setup and finalization. The relay itself can limit throughput.
+The default suite uses a 4 MiB layer and 40 ms of added round-trip delay.
+
+```sh
+TINYPROXY_BIN=bin/tinyproxy RUDP_TEST_REPORT=1 \
+  RUDP_TEST_LAYER_MIB=16 RUDP_TEST_RTT_MS=40 \
+  python3 -m unittest -v tests.test_rudp_push.RegistryPush
+```
+
+A separate plaintext test holds back a segment and selective ACKs until
+the reported bitmap reaches offset 300, then verifies exact delivery.
+Another suppresses every Window offer and checks the legacy limit.
 
 For a latency check, insert a relay delaying each UDP direction by 50 ms.
 Use a local HTTP backend, open a fresh client TCP connection per request

@@ -134,7 +134,7 @@ static void establish(struct rudp_route *r, const struct rudp_peer *peer, uint64
 	memset(&r->streams, 0, sizeof(r->streams));
 	memset(r->closed, 0, sizeof(r->closed));
 	r->last_rx = r->idle_since = now;
-	r->path = (struct rudp_path){ .cwnd = 10, .threshold = 256, .rto = 1000 };
+	r->path = (struct rudp_path){ .cwnd = 10, .threshold = RUDP_MAX_CWND, .rto = 1000 };
 	/* Sample only a first-attempt handshake. A delayed reply to an
 	 * earlier attempt would underestimate the round trip. */
 	if (!r->server && r->retry_ms == 500 && now > r->hello_sent &&
@@ -142,7 +142,7 @@ static void establish(struct rudp_route *r, const struct rudp_peer *peer, uint64
 		unsigned int sample = (unsigned int)(now - r->hello_sent);
 		r->path.srtt = sample;
 		r->path.variation = sample / 2;
-		r->path.rto = sample < 17 ? 50 : 3 * sample;
+		r->path.rto = sample < 34 ? 100 : 3 * sample;
 	}
 	r->ready = true;
 	LOG_INFO("RUDP link established", "line", _LOGV(r->route->line_no));
@@ -196,7 +196,7 @@ static bool accept_plain(struct rudp_route *r, const struct rudp_peer *from,
 	bool open = !memcmp(wire, "TR1O", 4);
 	if (!open && memcmp(wire, "TR1P", 4))
 		return false;
-	if (wire[HEADER] < PK_SEGMENT || wire[HEADER] > PK_CLOSE)
+	if (wire[HEADER] < PK_SEGMENT || (wire[HEADER] > PK_CLOSE && wire[HEADER] != PK_WINDOW))
 		return false;
 	if (open) {
 		const unsigned char *p = wire + HEADER + 1;
@@ -243,7 +243,10 @@ static void receive_packet(struct rudp_route *r, const struct rudp_peer *from,
 	size_t len = n - HEADER - 1;
 	if (kind == PK_CLOSE && !len)
 		rudp_disconnect(r);
-	else if (kind >= PK_SEGMENT && kind <= PK_RESET)
+	else if (kind == PK_WINDOW && !len && !r->path.wide) {
+		r->path.wide = true;
+		rudp_activate(r);
+	} else if (kind >= PK_SEGMENT && kind <= PK_RESET)
 		rudp_dispatch(r, kind, wire + HEADER + 1, len);
 }
 
@@ -337,6 +340,11 @@ int rudp_start(struct stream_route_ctx *ctx)
 		rc = -compat_socket_errno();
 		goto fail;
 	}
+	/* Absorb bursts while the event loop handles the TCP legs. The OS
+	 * may clamp these requests or leave its defaults in place. */
+	int size = 2 * 1024 * 1024;
+	setsockopt(r->fd, SOL_SOCKET, SO_RCVBUF, compat_setsockopt_optval(&size), sizeof(size));
+	setsockopt(r->fd, SOL_SOCKET, SO_SNDBUF, compat_setsockopt_optval(&size), sizeof(size));
 	if (r->server) {
 		rc = bind_with_wait(r->fd, (struct sockaddr *)&local.address, local.len, route);
 		if (rc)
