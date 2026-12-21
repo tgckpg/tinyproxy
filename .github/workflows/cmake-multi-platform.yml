@@ -345,7 +345,6 @@ jobs:
   windows:
     name: Windows build
     runs-on: windows-2022
-    continue-on-error: true
 
     steps:
       - *checkout
@@ -380,9 +379,49 @@ jobs:
           make clean
           make all VERSION="${BUILD_VER}"
 
+      - name: Add a second IPv4 address for wildcard UDP tests
+        shell: pwsh
+        run: |
+          # New-NetIPAddress disables DHCP. Use a connected static adapter
+          # without a default route, such as the runner's virtual NAT adapter.
+          $static = Get-NetIPInterface -AddressFamily IPv4 -ConnectionState Connected -Dhcp Disabled
+          $uplinks = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0'
+          $primary = Get-NetIPAddress -AddressFamily IPv4 -Type Unicast -AddressState Preferred |
+            Where-Object {
+              $_.InterfaceIndex -in $static.InterfaceIndex -and
+              $_.InterfaceIndex -notin $uplinks.InterfaceIndex -and
+              $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and !$_.SkipAsSource
+            } | Select-Object -First 1
+          if (!$primary) { throw 'No static secondary adapter for the UDP wildcard test' }
+
+          $index = $primary.InterfaceIndex
+          $aliasIP = '198.51.100.2'
+          Write-Host "Testing $($primary.IPAddress) and $aliasIP on $($primary.InterfaceAlias)"
+          New-NetIPAddress -InterfaceIndex $index -IPAddress $aliasIP -PrefixLength 32 `
+            -PolicyStore ActiveStore -SkipAsSource $true | Out-Null
+          "UDP_TEST_IFINDEX=$index" >> $env:GITHUB_ENV
+          "UDP_TEST_ALIAS=$aliasIP" >> $env:GITHUB_ENV
+
+          # Wait for duplicate address detection before handing the pair to Winsock.
+          for ($i = 0; $i -lt 40; $i++) {
+            $addr = Get-NetIPAddress -InterfaceIndex $index -IPAddress $aliasIP
+            if ($addr.AddressState -eq 'Preferred') { break }
+            if ($addr.AddressState -eq 'Duplicate') { throw "Duplicate UDP test address $aliasIP" }
+            Start-Sleep -Milliseconds 250
+          }
+          if ($addr.AddressState -ne 'Preferred') { throw "$aliasIP state is $($addr.AddressState)" }
+          "TINYPROXY_UDP_TEST_IPV4=$($primary.IPAddress),$aliasIP" >> $env:GITHUB_ENV
+
       - name: Test
         shell: msys2 {0}
         run: make test
+
+      - name: Remove the UDP test address
+        if: always() && env.UDP_TEST_IFINDEX != ''
+        shell: pwsh
+        run: |
+          Remove-NetIPAddress -InterfaceIndex $env:UDP_TEST_IFINDEX -IPAddress $env:UDP_TEST_ALIAS `
+            -PolicyStore ActiveStore -Confirm:$false
 
       - name: Package artifact
         shell: msys2 {0}

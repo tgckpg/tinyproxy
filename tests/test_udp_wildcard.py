@@ -88,7 +88,20 @@ def windows_ipv4_targets() -> list[str]:
 @cache
 def ipv4_targets() -> list[str]:
 	"""Return local destinations reachable from a client bound to the first one."""
+	# CI provisions a specific pair on one adapter. Never substitute another
+	# address or downgrade to a single-address test if setup or routing fails.
+	configured = os.environ.get("TINYPROXY_UDP_TEST_IPV4")
+	if configured is not None:
+		hosts = [str(ipaddress.IPv4Address(ip.strip())) for ip in configured.split(",")]
+		if len(hosts) != 2 or hosts[0] == hosts[1] or "0.0.0.0" in hosts:
+			raise AssertionError("TINYPROXY_UDP_TEST_IPV4 requires two distinct local IPv4 addresses")
+		if not udp_path_works(*hosts):
+			raise AssertionError(f"UDP wildcard test addresses cannot exchange datagrams: {hosts}")
+		return hosts
+
 	if sys.platform == "win32":
+		if os.environ.get("GITHUB_ACTIONS") == "true":
+			raise AssertionError("Windows CI did not provision TINYPROXY_UDP_TEST_IPV4")
 		return windows_ipv4_targets()
 
 	# Darwin and FreeBSD require an explicit lo0 alias for 127.0.0.2.
