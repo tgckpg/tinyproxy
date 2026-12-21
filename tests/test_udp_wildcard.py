@@ -1,8 +1,11 @@
 import asyncio
+import ipaddress
 import os
 import socket
 import struct
+import sys
 from contextlib import contextmanager
+from functools import cache
 
 from .support import (
 	LISTEN_HOST,
@@ -30,7 +33,43 @@ def udp_socket(family: int = socket.AF_INET):
 		yield sock
 
 
+def windows_ipv4_targets() -> list[str]:
+	# Windows can bind 127.0.0.2 yet reject it as an IP_PKTINFO source
+	# (WSAEADDRNOTAVAIL). Winsock's ..localmachine lists registered addresses.
+	# Pass bytes so Python doesn't try to IDNA-encode the empty labels.
+	entries = socket.getaddrinfo(b"..localmachine", 0, socket.AF_INET, socket.SOCK_DGRAM)
+	for entry in entries:
+		host = entry[4][0]
+		ip = ipaddress.IPv4Address(host)
+		if ip.is_loopback or ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+			continue
+
+		# Check this local path independently before starting tinyproxy.
+		with udp_socket() as client, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+			client.settimeout(1)
+			probe.settimeout(1)
+			try:
+				probe.bind((host, 0))
+				client.sendto(b"probe", probe.getsockname())
+				data, peer = probe.recvfrom(16)
+				if (data, peer) != (b"probe", client.getsockname()):
+					continue
+				probe.sendto(data, peer)
+				if client.recvfrom(16) == (data, probe.getsockname()):
+					return [LISTEN_HOST, host]
+			except OSError as exc:
+				print(f"Local UDP probe for {host} failed: {exc}")
+
+	if os.environ.get("GITHUB_ACTIONS") == "true":
+		raise AssertionError("Windows runner needs a reachable second local IPv4 address")
+	return [LISTEN_HOST]
+
+
+@cache
 def ipv4_targets() -> list[str]:
+	if sys.platform == "win32":
+		return windows_ipv4_targets()
+
 	# Darwin and FreeBSD require an explicit lo0 alias for 127.0.0.2.
 	with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
 		try:
@@ -101,10 +140,15 @@ async def check_wildcard_forwarding(family: int, hosts: list[str], proxy_v2: boo
 				assert source == target, f"reply from {source}, expected {target}"
 
 
+async def test_udp_wildcard_loopback() -> None:
+	await check_wildcard_forwarding(socket.AF_INET, [LISTEN_HOST], proxy_v2=False)
+
+
 async def test_udp_wildcard_reply_source() -> None:
 	hosts = ipv4_targets()
 	if len(hosts) < 2:
-		raise SkipTest("multi-address test requires a 127.0.0.2 loopback alias")
+		raise SkipTest("multi-address test requires a second local IPv4 address")
+	print(f"UDP wildcard targets: {hosts}")
 	await check_wildcard_forwarding(socket.AF_INET, hosts, proxy_v2=False)
 
 
@@ -132,6 +176,7 @@ async def test_udp_wildcard_builtin() -> None:
 
 
 TESTS = [
+	("test_udp_wildcard_loopback", test_udp_wildcard_loopback),
 	("test_udp_wildcard_reply_source", test_udp_wildcard_reply_source),
 	("test_udp_wildcard_proxy_v2", test_udp_wildcard_proxy_v2),
 	("test_udp6_wildcard_roundtrip", test_udp6_wildcard_roundtrip),

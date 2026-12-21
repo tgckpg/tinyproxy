@@ -57,7 +57,10 @@ The current UDP implementation is intentionally simple:
 
 - IPv4 and IPv6 wildcard listeners (0.0.0.0 and [::]) send unicast
   replies from the local IP that received the request. Linux, macOS,
-  FreeBSD and Windows support this without extra configuration.
+  FreeBSD and Windows support this for assigned unicast addresses.
+  On Windows, binding a socket to another loopback address such as
+  127.0.0.2 can succeed even when Winsock rejects that reply source
+  with WSAEADDRNOTAVAIL (10049).
 - Each client address, client port and local receiving IP has its own
   upstream socket so delayed replies retain the correct source address.
   The broadcast_reply=upstream option still uses the upstream endpoint.
