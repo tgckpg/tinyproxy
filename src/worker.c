@@ -441,6 +441,7 @@ int worker_enqueue_datagram_packet(
 	struct datagram_route_ctx *ctx,
 	const struct sockaddr *peer_addr,
 	socklen_t peer_addr_len,
+	struct in_addr reply_addr,
 	const unsigned char *data,
 	size_t data_len)
 {
@@ -475,6 +476,7 @@ int worker_enqueue_datagram_packet(
 		peer_addr_len
 	);
 	msg->payload.datagram_packet.peer_addr_len = peer_addr_len;
+	msg->payload.datagram_packet.reply_addr = reply_addr;
 
 	if (data_len > 0) {
 		msg->payload.datagram_packet.data = malloc(data_len);

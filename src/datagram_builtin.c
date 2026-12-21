@@ -87,17 +87,7 @@ int start_datagram_builtin(struct datagram_client *c)
 			return 0;
 		}
 
-		if (sendto(
-			    c->ctx->listen_fd,
-			    res.data,
-			    res.data_len,
-			    0,
-			    (const struct sockaddr *)&c->client_addr,
-			    c->client_addr_len) < 0) {
-			return -EVUTIL_SOCKET_ERROR();
-		}
-
-		return 0;
+		return send_datagram_reply(c, res.data, res.data_len);
 
 	case X_BUILTIN_ACTION_DISCARD:
 		return 0;

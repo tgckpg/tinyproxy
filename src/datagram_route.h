@@ -25,6 +25,7 @@ struct datagram_route_ctx {
 
 	struct sockaddr_storage local_addr;
 	socklen_t local_addr_len;
+	bool recv_pktinfo;
 
 	struct datagram_client *clients;
 

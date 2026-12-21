@@ -17,6 +17,7 @@ from . import test_tcp_keep_alive
 from . import test_tcp_stress
 from . import test_tcp_backpressure
 from . import test_udp_basic
+from . import test_udp_wildcard
 from . import test_udp_idle_timeout
 from . import test_haproxy_proxy_v2
 from . import test_udp_proxy_v2
@@ -34,6 +35,7 @@ UDP_PROXY_TEST_MODULES = [
 ]
 
 STANDALONE_TEST_MODULES = [
+	test_udp_wildcard,
 	test_tcp_stress,
 	test_unix_listeners,
 	test_haproxy_proxy_v2,

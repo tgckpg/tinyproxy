@@ -56,7 +56,11 @@ UDP is connectionless, but the proxy keeps a small per-client mapping internally
 The current UDP implementation is intentionally simple:
 
 - IPv4 only for now.
-- One upstream UDP socket per observed client address.
+- One upstream UDP socket per client address and port. On Linux, IPv4
+  wildcard listeners (0.0.0.0) also distinguish the local receiving IP.
+  Unicast replies use that IP as their source and UDP Proxy Protocol v2
+  reports it as the destination. The broadcast_reply=upstream option
+  still sends replies from the configured upstream endpoint.
 - Idle client mappings are expired after a timeout.
 - No attempt is made to provide delivery guarantees.
 - No attempt is made to reassemble fragmented UDP traffic.

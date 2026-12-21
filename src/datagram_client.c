@@ -81,10 +81,12 @@ void cleanup_idle_datagram_clients(struct datagram_route_ctx *ctx)
 struct datagram_client *find_datagram_client(
 	const struct datagram_route_ctx *ctx,
 	const struct sockaddr_storage *addr,
-	socklen_t addr_len
+	socklen_t addr_len,
+	struct in_addr reply_addr
 ) {
 	for (struct datagram_client *c = ctx->clients; c != NULL; c = c->next) {
-		if (sockaddr_equal(&c->client_addr, c->client_addr_len, addr, addr_len)) {
+		if (c->reply_addr.s_addr == reply_addr.s_addr &&
+		    sockaddr_equal(&c->client_addr, c->client_addr_len, addr, addr_len)) {
 			return c;
 		}
 	}
@@ -235,6 +237,11 @@ int send_datagram_payload_to_upstream(
 		return -EAFNOSUPPORT;
 	}
 
+	struct sockaddr_in dst = *(const struct sockaddr_in *)&ctx->local_addr;
+	if (c->reply_addr.s_addr != INADDR_ANY) {
+		dst.sin_addr = c->reply_addr;
+	}
+
 	unsigned char hdr[256];
 	size_t hdr_len = 0;
 
@@ -243,8 +250,8 @@ int send_datagram_payload_to_upstream(
 		sizeof(hdr),
 		(const struct sockaddr *)&c->client_addr,
 		c->client_addr_len,
-		(const struct sockaddr *)&ctx->local_addr,
-		ctx->local_addr_len,
+		(const struct sockaddr *)&dst,
+		sizeof(dst),
 		SOCK_DGRAM,
 		&hdr_len
 	);
@@ -275,7 +282,6 @@ static int send_datagram_payload_to_client(
 	size_t data_len)
 {
 	struct datagram_route_ctx *ctx = c->ctx;
-	ssize_t sent;
 
 	if (ctx->route->opts.broadcast_reply == BROADCAST_REPLY_UPSTREAM) {
 		return datagram_raw_send_udp_ipv4(
@@ -287,14 +293,45 @@ static int send_datagram_payload_to_client(
 			data_len);
 	}
 
-	sent = sendto(
-		ctx->listen_fd,
-		(const char *)data,
-		data_len,
-		0,
-		(const struct sockaddr *)&c->client_addr,
-		c->client_addr_len
-	);
+	return send_datagram_reply(c, data, data_len);
+}
+
+int send_datagram_reply(
+	const struct datagram_client *c,
+	const void *data,
+	size_t data_len)
+{
+	ssize_t sent;
+
+#ifdef __linux__
+	if (c->reply_addr.s_addr != INADDR_ANY) {
+		union {
+			struct cmsghdr align;
+			unsigned char buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
+		} control = {0};
+		struct iovec iov = { .iov_base = (void *)data, .iov_len = data_len };
+		struct msghdr msg = {
+			.msg_name = (void *)&c->client_addr,
+			.msg_namelen = c->client_addr_len,
+			.msg_iov = &iov,
+			.msg_iovlen = 1,
+			.msg_control = control.buf,
+			.msg_controllen = sizeof(control.buf),
+		};
+		/* Select only the source IP. Leave the egress interface to routing. */
+		struct in_pktinfo info = { .ipi_spec_dst = c->reply_addr };
+		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+		cm->cmsg_level = IPPROTO_IP;
+		cm->cmsg_type = IP_PKTINFO;
+		cm->cmsg_len = CMSG_LEN(sizeof(info));
+		memcpy(CMSG_DATA(cm), &info, sizeof(info));
+		sent = sendmsg(c->ctx->listen_fd, &msg, 0);
+	} else
+#endif
+	{
+		sent = sendto(c->ctx->listen_fd, (const char *)data, data_len, 0,
+			(const struct sockaddr *)&c->client_addr, c->client_addr_len);
+	}
 
 	if (sent < 0) {
 		return -EVUTIL_SOCKET_ERROR();
@@ -356,7 +393,8 @@ struct datagram_client *create_datagram_client(
 	struct datagram_route_ctx *ctx,
 	struct event_base *base,
 	const struct sockaddr_storage *client_addr,
-	socklen_t client_addr_len)
+	socklen_t client_addr_len,
+	struct in_addr reply_addr)
 {
 	const struct route *r = ctx->route;
 
@@ -369,6 +407,7 @@ struct datagram_client *create_datagram_client(
 	c->fd = -1;
 	c->client_addr = *client_addr;
 	c->client_addr_len = client_addr_len;
+	c->reply_addr = reply_addr;
 	c->last_seen = time(NULL);
 
 	int rc = connect_datagram_upstream(c, &r->upstream);
