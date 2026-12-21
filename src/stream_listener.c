@@ -11,6 +11,14 @@
 #include "rudp.h"
 #include "stream_conn.h"
 
+/* Linux caps the backlog at net.core.somaxconn. Some libc headers still
+ * define SOMAXCONN as 128 even on kernels with a much larger queue. */
+#if defined(__linux__) && SOMAXCONN < 4096
+#define TCP_LISTEN_BACKLOG 4096
+#else
+#define TCP_LISTEN_BACKLOG SOMAXCONN
+#endif
+
 static void accept_cb(
 	struct evconnlistener *listener,
 	evutil_socket_t client_fd,
@@ -132,7 +140,7 @@ static int bind_tcp_stream_listener(struct stream_route_ctx *ctx)
 		return rc;
 	}
 
-	if (listen(fd, -1) < 0) {
+	if (listen(fd, TCP_LISTEN_BACKLOG) < 0) {
 		int err = EVUTIL_SOCKET_ERROR();
 
 		LOG_ERROR("failed to listen on tcp listener socket",
@@ -147,7 +155,7 @@ static int bind_tcp_stream_listener(struct stream_route_ctx *ctx)
 		accept_cb,
 		ctx,
 		LEV_OPT_CLOSE_ON_FREE,
-		-1,
+		0, /* Already listening. Keep the backlog set above. */
 		fd
 	);
 	if (listener == NULL) {

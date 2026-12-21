@@ -35,6 +35,11 @@ async def run_one_concurrent(
 			# Keep this weak on purpose. Other tests cover exact builtin output.
 			if b":" not in got:
 				raise AssertionError(f"worker {i} got invalid client_addr response: {got!r}")
+		except asyncio.TimeoutError as exc:
+			client = writer.get_extra_info("sockname")
+			raise AssertionError(
+				f"worker {i} at {client} timed out waiting for client_addr"
+			) from exc
 		finally:
 			await close_writer(writer)
 
@@ -71,13 +76,20 @@ async def test_concurrent_connections() -> None:
 
 		done = 0
 
-		for task in asyncio.as_completed(tasks):
-			await task
-			done += 1
+		try:
+			for task in asyncio.as_completed(tasks):
+				await task
+				done += 1
 
-			if done % 1000 == 0:
-				elapsed = time.monotonic() - started_at
-				print(f"  {elapsed:.1f}s completed ({done}/{total})")
+				if done % 1000 == 0:
+					elapsed = time.monotonic() - started_at
+					print(f"  {elapsed:.1f}s completed ({done}/{total})")
+		except BaseException:
+			# Drain simultaneous failures before tearing down the proxy.
+			for task in tasks:
+				task.cancel()
+			await asyncio.gather(*tasks, return_exceptions=True)
+			raise
 
 
 TESTS = [
