@@ -37,6 +37,8 @@ struct datagram_client *find_datagram_client(
 	struct udp_reply_addr reply_addr
 );
 
+void log_datagram_reply_error(const struct datagram_client *c, int err);
+
 int send_datagram_reply(
 	const struct datagram_client *c,
 	const void *data,

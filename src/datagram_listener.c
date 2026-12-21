@@ -52,7 +52,7 @@ static int handle_datagram_builtin_packet(const struct worker_datagram_packet_ms
 
 	int rc = start_datagram_builtin(&tmp);
 	if (rc < 0) {
-		LOG_ERROR("udp builtin failed", "err", _LOGV(strerror(-rc)));
+		log_datagram_reply_error(&tmp, -rc);
 	}
 	return rc;
 }

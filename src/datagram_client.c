@@ -211,6 +211,17 @@ static int connect_datagram_upstream(struct datagram_client *c, const struct end
 	}
 }
 
+static struct sockaddr_storage datagram_local_addr(const struct datagram_client *c)
+{
+	struct sockaddr_storage dst = c->ctx->local_addr;
+	if (c->reply_addr.family == AF_INET) {
+		((struct sockaddr_in *)&dst)->sin_addr = c->reply_addr.ip.v4;
+	} else if (c->reply_addr.family == AF_INET6) {
+		((struct sockaddr_in6 *)&dst)->sin6_addr = c->reply_addr.ip.v6;
+	}
+	return dst;
+}
+
 int send_datagram_payload_to_upstream(
 	struct datagram_client *c,
 	const unsigned char *payload,
@@ -228,13 +239,7 @@ int send_datagram_payload_to_upstream(
 		return 0;
 	}
 
-	struct sockaddr_storage dst = ctx->local_addr;
-	if (c->reply_addr.family == AF_INET) {
-		((struct sockaddr_in *)&dst)->sin_addr = c->reply_addr.ip.v4;
-	} else if (c->reply_addr.family == AF_INET6) {
-		((struct sockaddr_in6 *)&dst)->sin6_addr = c->reply_addr.ip.v6;
-	}
-
+	struct sockaddr_storage dst = datagram_local_addr(c);
 	unsigned char hdr[256];
 	size_t hdr_len = 0;
 
@@ -308,6 +313,27 @@ int send_datagram_reply(
 	return 0;
 }
 
+void log_datagram_reply_error(const struct datagram_client *c, int err)
+{
+	struct sockaddr_storage local = datagram_local_addr(c);
+	char source[128], client[128];
+	const char *message;
+#ifdef _WIN32
+	if (err >= WSABASEERR) {
+		message = evutil_socket_error_to_string(err);
+	} else
+#endif
+	{
+		message = strerror(err);
+	}
+
+	LOG_ERROR("udp send to client failed",
+		"source", _LOGV_SOCKADDR(&local, c->ctx->local_addr_len, source, sizeof(source)),
+		"client", _LOGV_SOCKADDR(&c->client_addr, c->client_addr_len, client, sizeof(client)),
+		"ifindex", _LOGV(c->reply_addr.ifindex),
+		"code", _LOGV(err), "err", _LOGV(message));
+}
+
 static void upstream_read_cb(evutil_socket_t fd, short events, void *arg)
 {
 	struct datagram_client *c = arg;
@@ -342,9 +368,7 @@ static void upstream_read_cb(evutil_socket_t fd, short events, void *arg)
 
 		rc = send_datagram_payload_to_client(c, buf, (size_t)n);
 		if (rc != 0) {
-			LOG_ERROR("udp send to client failed",
-				"err", _LOGV(strerror(-rc))
-			);
+			log_datagram_reply_error(c, -rc);
 			goto out;
 		}
 	}

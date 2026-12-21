@@ -90,7 +90,13 @@ async def check_wildcard_forwarding(family: int, hosts: list[str], proxy_v2: boo
 			# Leave both requests outstanding from the same client IP and port.
 			for payload, peer, target in reversed(requests):
 				backend.sendto(payload, peer)
-				got, source = await receive(client)
+				try:
+					got, source = await receive(client)
+				except TimeoutError as exc:
+					raise AssertionError(
+						f"backend replied to {peer}, client {client.getsockname()} "
+						f"timed out waiting for {target} (proxy_v2={proxy_v2})"
+					) from exc
 				assert got == payload
 				assert source == target, f"reply from {source}, expected {target}"
 

@@ -17,7 +17,8 @@ struct udp_pktinfo {
 #endif
 };
 
-/* AF_UNSPEC lets the socket select the source. Only scoped IPv6 needs an index. */
+/* AF_UNSPEC lets the socket select the source. Keep the interface for
+ * scoped IPv6 and for IPv4 source selection on Winsock. */
 struct udp_reply_addr {
 	int family;
 	union {

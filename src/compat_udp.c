@@ -46,7 +46,7 @@ bool udp_reply_addr_equal(const struct udp_reply_addr *a, const struct udp_reply
 		return false;
 	}
 	if (a->family == AF_INET) {
-		return a->ip.v4.s_addr == b->ip.v4.s_addr;
+		return a->ip.v4.s_addr == b->ip.v4.s_addr && a->ifindex == b->ifindex;
 	}
 	if (a->family == AF_INET6) {
 		return a->ifindex == b->ifindex &&
@@ -111,6 +111,9 @@ static bool read_pktinfo(const udp_cmsg *cm, int family, struct udp_reply_addr *
 		if (addr == INADDR_BROADCAST || IN_MULTICAST(addr)) {
 			return true;
 		}
+#ifdef _WIN32
+		reply->ifindex = pi.ipi_ifindex;
+#endif
 		reply->family = AF_INET;
 		return true;
 	}
@@ -238,7 +241,24 @@ ssize_t compat_udp_send(evutil_socket_t fd, const struct udp_reply_addr *reply,
 	};
 	DWORD n;
 	if (WSASendMsg(fd, &msg, 0, &n, NULL, NULL) == SOCKET_ERROR) {
-		return -1;
+		int err = WSAGetLastError();
+
+		/* Let routing choose the interface first. If Winsock rejects the
+		 * source or route, retry once with the receiving interface. Keep
+		 * the source address and listener port on both attempts. */
+		if (reply->family != AF_INET || !reply->ifindex ||
+		    (err != WSAEADDRNOTAVAIL && err != WSAEINVAL &&
+		     err != WSAENETUNREACH && err != WSAEHOSTUNREACH)) {
+			return -1;
+		}
+		udp_pkt4 pi = {
+			.ipi_addr = reply->ip.v4,
+			.ipi_ifindex = reply->ifindex,
+		};
+		memcpy(UDP_DATA((udp_cmsg *)control.bytes), &pi, sizeof(pi));
+		if (WSASendMsg(fd, &msg, 0, &n, NULL, NULL) == SOCKET_ERROR) {
+			return -1;
+		}
 	}
 	return n;
 #else
