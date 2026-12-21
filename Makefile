@@ -25,6 +25,9 @@ else
 	$(STRIP) $(BIN)
 endif
 
+test-udp-wildcard: $(BIN)
+	TINYPROXY_BIN="$(BIN)" python3 -c 'import asyncio; from tests.run_tests import run_module_tests, test_udp_wildcard; asyncio.run(run_module_tests(test_udp_wildcard))'
+
 test-rudp: $(BIN)
 	TINYPROXY_BIN="$(BIN)" python3 -m unittest -v tests.test_rudp tests.test_rudp_push
 
@@ -43,4 +46,4 @@ install: install-man $(BIN)
 uninstall: uninstall-man $(BIN)
 	rm -f /usr/local/bin/tinyproxy
 
-.PHONY: all clean distclean test test-rudp strip install uninstall
+.PHONY: all clean distclean test test-udp-wildcard test-rudp strip install uninstall

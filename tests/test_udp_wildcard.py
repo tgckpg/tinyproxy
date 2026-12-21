@@ -1,57 +1,93 @@
 import asyncio
 import os
 import socket
-import sys
+import struct
+from contextlib import contextmanager
 
 from .support import (
 	LISTEN_HOST,
 	PROXY_PORT,
+	PROXY_V2_SIG,
 	SkipTest,
 	parse_proxy_v2_udp4_packet,
 	run_tinyproxy_with_conf,
 )
 
 
-def udp_socket() -> socket.socket:
-	if not sys.platform.startswith("linux"):
-		raise SkipTest("uses Linux 127/8 loopback addresses")
+@contextmanager
+def udp_socket(family: int = socket.AF_INET):
+	host = "::1" if family == socket.AF_INET6 else LISTEN_HOST
+	if family == socket.AF_INET6 and not socket.has_ipv6:
+		raise SkipTest("IPv6 unavailable")
+	with socket.socket(family, socket.SOCK_DGRAM) as sock:
+		try:
+			sock.bind((host, 0))
+		except OSError as exc:
+			if family == socket.AF_INET6:
+				raise SkipTest(f"IPv6 loopback unavailable: {exc}") from exc
+			raise
+		sock.settimeout(3)
+		yield sock
 
-	sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-	sock.bind((LISTEN_HOST, 0))
-	sock.setblocking(False)
-	return sock
+
+def ipv4_targets() -> list[str]:
+	# Darwin and FreeBSD require an explicit lo0 alias for 127.0.0.2.
+	with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+		try:
+			probe.bind(("127.0.0.2", 0))
+		except OSError:
+			return [LISTEN_HOST]
+	return [LISTEN_HOST, "127.0.0.2"]
 
 
 async def receive(sock: socket.socket) -> tuple[bytes, tuple[str, int]]:
-	return await asyncio.wait_for(
-		asyncio.get_running_loop().sock_recvfrom(sock, 1024), timeout=3.0
+	# Also works on Python versions without loop.sock_recvfrom().
+	data, addr = await asyncio.to_thread(sock.recvfrom, 1024)
+	return data, addr[:2]
+
+
+def check_proxy_header(packet: bytes, client: socket.socket, target: tuple[str, int]) -> bytes:
+	if client.family == socket.AF_INET:
+		src, dst, payload = parse_proxy_v2_udp4_packet(packet)
+		assert src == client.getsockname()
+		assert dst == target, f"PROXY v2 destination {dst}, expected {target}"
+		return payload
+
+	# The IPv6 header makes an accidental wildcard destination visible even
+	# when ::1 is the only available IPv6 address on the test machine.
+	host, port = client.getsockname()[:2]
+	expected = (
+		PROXY_V2_SIG + struct.pack("!BBH", 0x21, 0x22, 36)
+		+ socket.inet_pton(socket.AF_INET6, host)
+		+ socket.inet_pton(socket.AF_INET6, target[0])
+		+ struct.pack("!HH", port, target[1])
 	)
+	assert packet.startswith(expected), f"bad UDP6 PROXY header: {packet[:52]!r}"
+	return packet[len(expected):]
 
 
-async def check_wildcard_forwarding(proxy_v2: bool) -> None:
-	# Leave both requests outstanding from the same client IP and port.
-	with udp_socket() as backend, udp_socket() as client:
+async def check_wildcard_forwarding(family: int, hosts: list[str], proxy_v2: bool) -> None:
+	wildcard = "[::]" if family == socket.AF_INET6 else "0.0.0.0"
+	with udp_socket() as backend, udp_socket(family) as client:
 		options = " proxy_v2" if proxy_v2 else ""
 		conf = (
-			f"listen udp 0.0.0.0:{PROXY_PORT} "
+			f"listen udp {wildcard}:{PROXY_PORT} "
 			f"udp {LISTEN_HOST}:{backend.getsockname()[1]}{options}\n"
 		)
 		async with run_tinyproxy_with_conf(
 			os.environ["TINYPROXY_BIN"], conf, args=["-w", "2"], proto="udp",
 		):
 			requests = []
-			for host in ("127.0.0.2", "127.0.0.3"):
+			for host in hosts:
 				target = (host, PROXY_PORT)
 				client.sendto(host.encode(), target)
 				payload, peer = await receive(backend)
 				if proxy_v2:
-					src, dst, payload = parse_proxy_v2_udp4_packet(payload)
-					assert src == client.getsockname()
-					assert dst == target, f"PROXY v2 destination {dst}, expected {target}"
+					payload = check_proxy_header(payload, client, target)
 				assert payload == host.encode()
 				requests.append((payload, peer, target))
 
-			# A single remembered address per listener or per peer is insufficient.
+			# Leave both requests outstanding from the same client IP and port.
 			for payload, peer, target in reversed(requests):
 				backend.sendto(payload, peer)
 				got, source = await receive(client)
@@ -60,18 +96,29 @@ async def check_wildcard_forwarding(proxy_v2: bool) -> None:
 
 
 async def test_udp_wildcard_reply_source() -> None:
-	await check_wildcard_forwarding(proxy_v2=False)
+	hosts = ipv4_targets()
+	if len(hosts) < 2:
+		raise SkipTest("multi-address test requires a 127.0.0.2 loopback alias")
+	await check_wildcard_forwarding(socket.AF_INET, hosts, proxy_v2=False)
 
 
 async def test_udp_wildcard_proxy_v2() -> None:
-	await check_wildcard_forwarding(proxy_v2=True)
+	await check_wildcard_forwarding(socket.AF_INET, ipv4_targets(), proxy_v2=True)
+
+
+async def test_udp6_wildcard_roundtrip() -> None:
+	await check_wildcard_forwarding(socket.AF_INET6, ["::1"], proxy_v2=False)
+
+
+async def test_udp6_wildcard_proxy_v2() -> None:
+	await check_wildcard_forwarding(socket.AF_INET6, ["::1"], proxy_v2=True)
 
 
 async def test_udp_wildcard_builtin() -> None:
 	conf = f"listen udp 0.0.0.0:{PROXY_PORT} builtin client_addr\n"
 	with udp_socket() as client:
 		async with run_tinyproxy_with_conf(os.environ["TINYPROXY_BIN"], conf, proto="udp"):
-			target = ("127.0.0.2", PROXY_PORT)
+			target = (ipv4_targets()[-1], PROXY_PORT)
 			client.sendto(b"hello", target)
 			got, source = await receive(client)
 			assert got == f"{LISTEN_HOST}:{client.getsockname()[1]}\n".encode()
@@ -81,5 +128,7 @@ async def test_udp_wildcard_builtin() -> None:
 TESTS = [
 	("test_udp_wildcard_reply_source", test_udp_wildcard_reply_source),
 	("test_udp_wildcard_proxy_v2", test_udp_wildcard_proxy_v2),
+	("test_udp6_wildcard_roundtrip", test_udp6_wildcard_roundtrip),
+	("test_udp6_wildcard_proxy_v2", test_udp6_wildcard_proxy_v2),
 	("test_udp_wildcard_builtin", test_udp_wildcard_builtin),
 ]

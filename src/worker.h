@@ -9,6 +9,7 @@
 
 #include "compat_thread.h"
 #include "compat.h"
+#include "compat_udp.h"
 #include "route.h"
 
 struct datagram_route_ctx;
@@ -49,7 +50,7 @@ struct worker_datagram_packet_msg {
 
 	struct sockaddr_storage peer_addr;
 	socklen_t peer_addr_len;
-	struct in_addr reply_addr;
+	struct udp_reply_addr reply_addr;
 
 	unsigned char *data;
 	size_t data_len;
@@ -84,7 +85,7 @@ int worker_enqueue_datagram_packet(
 	struct datagram_route_ctx *ctx,
 	const struct sockaddr *peer_addr,
 	socklen_t peer_addr_len,
-	struct in_addr reply_addr,
+	struct udp_reply_addr reply_addr,
 	const unsigned char *data,
 	size_t data_len);
 

@@ -124,7 +124,7 @@ static int dispatch_datagram_packet(
 	struct datagram_route_ctx *ctx,
 	const struct sockaddr *peer_addr,
 	socklen_t peer_addr_len,
-	struct in_addr reply_addr,
+	struct udp_reply_addr reply_addr,
 	const unsigned char *data,
 	size_t data_len)
 {
@@ -154,54 +154,11 @@ static int dispatch_datagram_packet(
 	);
 }
 
-#ifdef __linux__
-static ssize_t recv_ipv4_pktinfo(
-	evutil_socket_t fd, void *buf, size_t len,
-	struct sockaddr_storage *peer, socklen_t *peer_len,
-	struct in_addr *reply_addr)
-{
-	union {
-		struct cmsghdr align;
-		unsigned char buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
-	} control;
-	struct iovec iov = { .iov_base = buf, .iov_len = len };
-	struct msghdr msg = {
-		.msg_name = peer,
-		.msg_namelen = *peer_len,
-		.msg_iov = &iov,
-		.msg_iovlen = 1,
-		.msg_control = control.buf,
-		.msg_controllen = sizeof(control.buf),
-	};
-
-	ssize_t n = recvmsg(fd, &msg, 0);
-	if (n < 0) {
-		return n;
-	}
-
-	*peer_len = msg.msg_namelen;
-	for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-		if (cm->cmsg_level == IPPROTO_IP && cm->cmsg_type == IP_PKTINFO &&
-		    cm->cmsg_len >= CMSG_LEN(sizeof(struct in_pktinfo))) {
-			struct in_pktinfo info;
-			memcpy(&info, CMSG_DATA(cm), sizeof(info));
-			/* ipi_addr may be broadcast or multicast. Use the local unicast IP. */
-			*reply_addr = info.ipi_spec_dst;
-			return n;
-		}
-	}
-
-	/* A reply without the requested source address could go unnoticed. */
-	errno = (msg.msg_flags & MSG_CTRUNC) ? EMSGSIZE : EIO;
-	return -1;
-}
-#endif
-
 static void listen_read_cb(evutil_socket_t fd, short events, void *arg)
 {
 	struct datagram_route_ctx *ctx = arg;
 	struct sockaddr_storage peer_addr;
-	struct in_addr reply_addr = {0};
+	struct udp_reply_addr reply_addr = {0};
 	socklen_t peer_addr_len;
 	unsigned char buf[65535];
 	ssize_t n;
@@ -212,16 +169,8 @@ static void listen_read_cb(evutil_socket_t fd, short events, void *arg)
 	memset(&peer_addr, 0, sizeof(peer_addr));
 	peer_addr_len = sizeof(peer_addr);
 
-#ifdef __linux__
-	if (ctx->recv_pktinfo) {
-		n = recv_ipv4_pktinfo(fd, buf, sizeof(buf), &peer_addr, &peer_addr_len,
-			&reply_addr);
-	} else
-#endif
-	{
-		n = recvfrom(fd, (char *)buf, sizeof(buf), 0,
-			(struct sockaddr *)&peer_addr, &peer_addr_len);
-	}
+	n = compat_udp_recv(fd, &ctx->pktinfo, buf, sizeof(buf), &peer_addr,
+		&peer_addr_len, &reply_addr);
 
 	if (n < 0) {
 		int err = EVUTIL_SOCKET_ERROR();
@@ -443,18 +392,6 @@ static int bind_udp_datagram_listener(struct datagram_route_ctx *ctx)
 		}
 	}
 
-#ifdef __linux__
-	if (family == AF_INET &&
-	    ((const struct sockaddr_in *)&listen_addr)->sin_addr.s_addr == INADDR_ANY) {
-		if (setsockopt(ctx->listen_fd, IPPROTO_IP, IP_PKTINFO, &one, sizeof(one)) < 0) {
-			int err = errno;
-			LOG_ERROR("failed to enable IP_PKTINFO", "err", _LOGV(strerror(err)));
-			return -err;
-		}
-		ctx->recv_pktinfo = true;
-	}
-#endif
-
 	if (family == AF_INET6) {
 		int yes = 1;
 
@@ -496,6 +433,14 @@ static int bind_udp_datagram_listener(struct datagram_route_ctx *ctx)
 			"err", _LOGV(evutil_socket_error_to_string(err))
 		);
 		return -err;
+	}
+
+	rc = compat_udp_init(ctx->listen_fd, &listen_addr, &ctx->pktinfo);
+	if (rc < 0) {
+		LOG_ERROR("failed to enable UDP packet information",
+			"listen", _LOGV_ENDPOINT(&r->listen),
+			"err", _LOGV(evutil_socket_error_to_string(-rc)));
+		return rc;
 	}
 
 	rc = bind_with_wait(

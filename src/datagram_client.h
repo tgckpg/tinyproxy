@@ -13,7 +13,7 @@ struct datagram_client {
 
 	struct sockaddr_storage client_addr;
 	socklen_t client_addr_len;
-	struct in_addr reply_addr; /* INADDR_ANY lets the socket select the source. */
+	struct udp_reply_addr reply_addr;
 
 	time_t last_seen;
 
@@ -28,13 +28,13 @@ struct datagram_client *create_datagram_client(
 	struct event_base *base,
 	const struct sockaddr_storage *client_addr,
 	socklen_t client_addr_len,
-	struct in_addr reply_addr);
+	struct udp_reply_addr reply_addr);
 
 struct datagram_client *find_datagram_client(
 	const struct datagram_route_ctx *ctx,
 	const struct sockaddr_storage *addr,
 	socklen_t addr_len,
-	struct in_addr reply_addr
+	struct udp_reply_addr reply_addr
 );
 
 int send_datagram_reply(

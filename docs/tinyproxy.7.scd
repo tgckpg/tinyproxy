@@ -55,12 +55,12 @@ UDP is connectionless, but the proxy keeps a small per-client mapping internally
 
 The current UDP implementation is intentionally simple:
 
-- IPv4 only for now.
-- One upstream UDP socket per client address and port. On Linux, IPv4
-  wildcard listeners (0.0.0.0) also distinguish the local receiving IP.
-  Unicast replies use that IP as their source and UDP Proxy Protocol v2
-  reports it as the destination. The broadcast_reply=upstream option
-  still sends replies from the configured upstream endpoint.
+- IPv4 and IPv6 wildcard listeners (0.0.0.0 and [::]) send unicast
+  replies from the local IP that received the request. Linux, macOS,
+  FreeBSD and Windows support this without extra configuration.
+- Each client address, client port and local receiving IP has its own
+  upstream socket so delayed replies retain the correct source address.
+  The broadcast_reply=upstream option still uses the upstream endpoint.
 - Idle client mappings are expired after a timeout.
 - No attempt is made to provide delivery guarantees.
 - No attempt is made to reassemble fragmented UDP traffic.
@@ -101,6 +101,9 @@ The upstream receives:
 ```
 PROXY_V2_HEADER + ORIGINAL_UDP_PAYLOAD
 ```
+
+The header records the local destination IP and port for unicast requests.
+IPv6 uses INET6/DGRAM with a 36-byte address block.
 
 For IPv4 UDP, the header uses:
 

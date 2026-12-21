@@ -82,10 +82,10 @@ struct datagram_client *find_datagram_client(
 	const struct datagram_route_ctx *ctx,
 	const struct sockaddr_storage *addr,
 	socklen_t addr_len,
-	struct in_addr reply_addr
+	struct udp_reply_addr reply_addr
 ) {
 	for (struct datagram_client *c = ctx->clients; c != NULL; c = c->next) {
-		if (c->reply_addr.s_addr == reply_addr.s_addr &&
+		if (udp_reply_addr_equal(&c->reply_addr, &reply_addr) &&
 		    sockaddr_equal(&c->client_addr, c->client_addr_len, addr, addr_len)) {
 			return c;
 		}
@@ -228,18 +228,11 @@ int send_datagram_payload_to_upstream(
 		return 0;
 	}
 
-	if (c->client_addr.ss_family != AF_INET ||
-		ctx->local_addr.ss_family != AF_INET) {
-		LOG_ERROR("PROXY v2 UDP currently only supports IPv4",
-			"client_family", _LOGV(c->client_addr.ss_family),
-			"local_family", _LOGV(ctx->local_addr.ss_family)
-		);
-		return -EAFNOSUPPORT;
-	}
-
-	struct sockaddr_in dst = *(const struct sockaddr_in *)&ctx->local_addr;
-	if (c->reply_addr.s_addr != INADDR_ANY) {
-		dst.sin_addr = c->reply_addr;
+	struct sockaddr_storage dst = ctx->local_addr;
+	if (c->reply_addr.family == AF_INET) {
+		((struct sockaddr_in *)&dst)->sin_addr = c->reply_addr.ip.v4;
+	} else if (c->reply_addr.family == AF_INET6) {
+		((struct sockaddr_in6 *)&dst)->sin6_addr = c->reply_addr.ip.v6;
 	}
 
 	unsigned char hdr[256];
@@ -251,7 +244,7 @@ int send_datagram_payload_to_upstream(
 		(const struct sockaddr *)&c->client_addr,
 		c->client_addr_len,
 		(const struct sockaddr *)&dst,
-		sizeof(dst),
+		ctx->local_addr_len,
 		SOCK_DGRAM,
 		&hdr_len
 	);
@@ -301,37 +294,8 @@ int send_datagram_reply(
 	const void *data,
 	size_t data_len)
 {
-	ssize_t sent;
-
-#ifdef __linux__
-	if (c->reply_addr.s_addr != INADDR_ANY) {
-		union {
-			struct cmsghdr align;
-			unsigned char buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
-		} control = {0};
-		struct iovec iov = { .iov_base = (void *)data, .iov_len = data_len };
-		struct msghdr msg = {
-			.msg_name = (void *)&c->client_addr,
-			.msg_namelen = c->client_addr_len,
-			.msg_iov = &iov,
-			.msg_iovlen = 1,
-			.msg_control = control.buf,
-			.msg_controllen = sizeof(control.buf),
-		};
-		/* Select only the source IP. Leave the egress interface to routing. */
-		struct in_pktinfo info = { .ipi_spec_dst = c->reply_addr };
-		struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-		cm->cmsg_level = IPPROTO_IP;
-		cm->cmsg_type = IP_PKTINFO;
-		cm->cmsg_len = CMSG_LEN(sizeof(info));
-		memcpy(CMSG_DATA(cm), &info, sizeof(info));
-		sent = sendmsg(c->ctx->listen_fd, &msg, 0);
-	} else
-#endif
-	{
-		sent = sendto(c->ctx->listen_fd, (const char *)data, data_len, 0,
-			(const struct sockaddr *)&c->client_addr, c->client_addr_len);
-	}
+	ssize_t sent = compat_udp_send(c->ctx->listen_fd, &c->reply_addr,
+		data, data_len, (const struct sockaddr *)&c->client_addr, c->client_addr_len);
 
 	if (sent < 0) {
 		return -EVUTIL_SOCKET_ERROR();
@@ -394,7 +358,7 @@ struct datagram_client *create_datagram_client(
 	struct event_base *base,
 	const struct sockaddr_storage *client_addr,
 	socklen_t client_addr_len,
-	struct in_addr reply_addr)
+	struct udp_reply_addr reply_addr)
 {
 	const struct route *r = ctx->route;
 

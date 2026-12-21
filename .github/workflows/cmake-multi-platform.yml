@@ -273,6 +273,9 @@ jobs:
 
             gmake clean all EXTRA_CFLAGS="-Og -g3 -Wpedantic"
 
+            # Exercise two destinations on one wildcard UDP listener.
+            ifconfig lo0 inet 127.0.0.2/32 alias
+
             # BSD is running in a VM. Lower the requirements.
             #   GitHub Actions runner VM
             #   -> FreeBSD VM/emulator
@@ -330,6 +333,9 @@ jobs:
             VERSION="$BUILD_VER"
           cp bin/tinyproxy dist/prod/tinyproxy
           strip dist/prod/tinyproxy
+
+      - name: Add a second loopback address for wildcard UDP tests
+        run: sudo ifconfig lo0 inet 127.0.0.2 netmask 255.255.255.255 alias
 
       - *test
       - *package_name
