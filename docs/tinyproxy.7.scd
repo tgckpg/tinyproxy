@@ -39,13 +39,26 @@ establishes directional ChaCha20-Poly1305 keys. There is no automatic fallback.
 
 Multiple independent TCP streams share the route. Each stream has
 ordered delivery, selective acknowledgements and bidirectional half-close.
-Every retransmission uses a fresh packet number. A route has one peer.
+Every retransmission uses a fresh packet number. A direct route has one peer.
 An authenticated replacement closes existing streams. Plaintext sessions
 can only replace idle sessions. There is no forward secrecy.
 
-The dialer retains idle session state for 60 seconds without sending keepalives.
+The direct dialer retains idle session state for 60 seconds without sending keepalives.
 The listener allows a further 30 seconds. Processing runs on the main
 event loop. See docs/rudp.md for configuration and protocol limits.
+
+## Reverse RUDP
+
+With builtin origin the edge accepts TCP clients and authenticated UDP
+registrations. The origin initiates the handshake from its RUDP listener
+to the configured edge. The edge still uses secure and the origin uses
+accept_secure. Both are required. The edge assigns each new client to one
+of up to 64 origins in round-robin order. Stream IDs, congestion control
+and replay windows belong to the selected session.
+
+The origin sends a protected heartbeat every 3 seconds. A session expires
+after 9 seconds of silence. The origin re-registers automatically. Loss of
+a session closes its streams and leaves the other sessions running.
 
 # UDP
 

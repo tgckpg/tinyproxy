@@ -29,7 +29,7 @@ test-udp-wildcard: $(BIN)
 	TINYPROXY_BIN="$(BIN)" python3 -c 'import asyncio; from tests.run_tests import run_module_tests, test_udp_wildcard; asyncio.run(run_module_tests(test_udp_wildcard))'
 
 test-rudp: $(BIN)
-	TINYPROXY_BIN="$(BIN)" python3 -m unittest -v tests.test_rudp tests.test_rudp_push
+	TINYPROXY_BIN="$(BIN)" python3 -m unittest -v tests.test_rudp tests.test_rudp_reverse tests.test_rudp_push
 
 test: $(BIN) test-rudp
 	$(TEST_FLAGS) python3 -m tests.run_tests $(BIN)

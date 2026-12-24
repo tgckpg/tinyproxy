@@ -11,6 +11,11 @@ int x_builtin_parse(const char *s, enum x_builtin_upstream *out)
 		return -EINVAL;
 	}
 
+	if (strcmp(s, "origin") == 0) {
+		*out = X_BUILTIN_ORIGIN;
+		return 0;
+	}
+
 	if (strcmp(s, "client_addr") == 0) {
 		*out = X_BUILTIN_CLIENT_ADDR;
 		return 0;
@@ -47,6 +52,8 @@ int x_builtin_parse(const char *s, enum x_builtin_upstream *out)
 const char *x_builtin_name(enum x_builtin_upstream builtin)
 {
 	switch (builtin) {
+	case X_BUILTIN_ORIGIN:
+		return "origin";
 	case X_BUILTIN_CLIENT_ADDR:
 		return "client_addr";
 	case X_BUILTIN_DISCARD:

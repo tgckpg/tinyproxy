@@ -7,6 +7,8 @@
 #include "route.h"
 
 int parse_route_line(char *line, struct route *route);
+int find_conflicting_route(const struct route *routes, size_t count,
+	const struct route *new_route, const struct endpoint **conflict);
 
 int load_routes_from_text(
 	const char *name,

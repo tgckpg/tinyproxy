@@ -60,10 +60,24 @@ static bool same_listen_endpoint(
 
 	switch (a->proto) {
 	case PROTO_RUDP:
-	case PROTO_TCP:
 	case PROTO_UDP:
-		return strcmp(a->host, b->host) == 0 &&
-			a->port == b->port;
+	case PROTO_TCP: {
+		if (a->port != b->port || a->kind != b->kind)
+			return false;
+		if (!strcmp(a->host, b->host))
+			return true;
+		/* RUDP binds exclusively. Account for wildcard overlap and
+		 * equivalent IPv6 spellings before starting either route. */
+		if (a->proto != PROTO_RUDP && b->proto != PROTO_RUDP)
+			return false;
+		if (a->kind == ENDPOINT_INET)
+			return !strcmp(a->host, "0.0.0.0") || !strcmp(b->host, "0.0.0.0");
+		struct in6_addr x, y;
+		return inet_pton(AF_INET6, a->host, &x) == 1 &&
+			inet_pton(AF_INET6, b->host, &y) == 1 &&
+			(IN6_IS_ADDR_UNSPECIFIED(&x) || IN6_IS_ADDR_UNSPECIFIED(&y) ||
+			 !memcmp(&x, &y, sizeof(x)));
+	}
 
 	case PROTO_UNIX_STREAM:
 	case PROTO_UNIX_DGRAM:
@@ -74,17 +88,30 @@ static bool same_listen_endpoint(
 	}
 }
 
-static int find_conflicting_route(
-	const struct route *routes,
-	size_t count,
-	const struct route *new_route
-) {
-	for (size_t i = 0; i < count; i++) {
-		if (same_listen_endpoint(&routes[i].listen, &new_route->listen)) {
-			return (int)i;
+/* Only local binds belong here. In particular, edge= is a remote target. */
+static const struct endpoint *route_listener(const struct route *route, unsigned index)
+{
+	if (!index)
+		return &route->listen;
+	if (index == 1 && route->opts.origin.port)
+		return &route->opts.origin;
+	return NULL;
+}
+
+int find_conflicting_route(const struct route *routes, size_t count,
+	const struct route *new_route, const struct endpoint **conflict)
+{
+	for (size_t i = 0; i < count; ++i) {
+		const struct endpoint *a, *b;
+		for (unsigned j = 0; (a = route_listener(&routes[i], j)); ++j) {
+			for (unsigned k = 0; (b = route_listener(new_route, k)); ++k) {
+				if (same_listen_endpoint(a, b)) {
+					*conflict = b;
+					return (int)i;
+				}
+			}
 		}
 	}
-
 	return -1;
 }
 
@@ -247,6 +274,33 @@ static int parse_positive_int(const char *s, int *out)
 	return 0;
 }
 
+static int parse_origin(const char *value, uint16_t *port)
+{
+	if (*port || strncmp(value, "rudp:", 5) || !isdigit((unsigned char)value[5]))
+		return -EINVAL;
+	return parse_port(value + 5, port);
+}
+
+static int parse_endpoint(enum endpoint_proto proto, const char *s, struct endpoint *ep);
+
+static int parse_edge(const char *value, struct endpoint *edge)
+{
+	if (edge->port || parse_endpoint(PROTO_RUDP, value, edge))
+		return -EINVAL;
+
+	/* Unlike a bind address the registration target must be concrete. */
+	if (edge->kind == ENDPOINT_INET) {
+		struct in_addr ip;
+		if (inet_pton(AF_INET, edge->host, &ip) != 1 || ip.s_addr == INADDR_ANY)
+			return -EINVAL;
+	} else {
+		struct in6_addr ip;
+		if (inet_pton(AF_INET6, edge->host, &ip) != 1 || IN6_IS_ADDR_UNSPECIFIED(&ip))
+			return -EINVAL;
+	}
+	return 0;
+}
+
 static int parse_route_options(char *s, struct route_options *opts)
 {
 	char *saveptr = NULL;
@@ -309,6 +363,8 @@ static int parse_route_options(char *s, struct route_options *opts)
 
 			PARSE_ENUM_OPT("secure", secure_parse, secure);
 			PARSE_ENUM_OPT("accept_secure", secure_parse, accept_secure);
+			PARSE_ENUM_OPT("origin", parse_origin, origin.port);
+			PARSE_ENUM_OPT("edge", parse_edge, edge);
 			PARSE_INT_OPT("idle_timeout", idle_timeout_sec);
 			PARSE_INT_OPT("connect_timeout", connect_timeout_sec);
 			PARSE_INT_OPT("bind_wait", bind_wait_sec);
@@ -497,6 +553,18 @@ int parse_route_line(char *line, struct route *route)
 		}
 	}
 
+	/* The extra UDP listener inherits the TCP address and family. */
+	if (route->opts.origin.port) {
+		uint16_t port = route->opts.origin.port;
+		route->opts.origin = route->listen;
+		route->opts.origin.proto = PROTO_RUDP;
+		route->opts.origin.port = port;
+	}
+
+	/* A reverse origin forwarding PROXY must consume the edge's header. */
+	if (route->opts.edge.port && route->opts.proxy_v2)
+		route->opts.accept_proxy_v2 = true;
+
 	return 0;
 }
 
@@ -603,7 +671,8 @@ int load_routes_from_text(
 
 		r->line_no = line_no;
 
-		int conflict_idx = find_conflicting_route(routes, count, r);
+		const struct endpoint *conflict;
+		int conflict_idx = find_conflicting_route(routes, count, r, &conflict);
 		if (conflict_idx >= 0) {
 			const struct route *old = &routes[conflict_idx];
 
@@ -611,7 +680,7 @@ int load_routes_from_text(
 				"name", _LOGV(name ? name : "<memory>"),
 				"line", _LOGV(line_no),
 				"conflicts_with_line", _LOGV(old->line_no),
-				"listen", _LOGV_ENDPOINT(&r->listen),
+				"listen", _LOGV_ENDPOINT(conflict),
 				"text", _LOGV(original)
 			);
 

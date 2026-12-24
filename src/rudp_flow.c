@@ -1,8 +1,9 @@
 #include "rudp_flow.h"
 #include "proxy_proto_v2.h"
+#include "stream_builtin.h"
 #include <stdlib.h>
 
-static void reset_stream(struct rudp_route *r, uint32_t id)
+static void reset_stream(struct rudp_session *r, uint32_t id)
 {
 	unsigned char msg[4];
 	put_id(msg, id);
@@ -11,11 +12,12 @@ static void reset_stream(struct rudp_route *r, uint32_t id)
 
 void rudp_destroy(struct rudp_flow *f, bool notify)
 {
-	struct rudp_route *r = f->r;
+	struct rudp_session *r = f->r;
 	struct rudp_flow **link = &r->flows[f->id % RUDP_BUCKETS];
 	while (*link != f)
 		link = &(*link)->next;
 	*link = f->next;
+	--r->owner->count;
 	if (!--r->count)
 		r->idle_since = rudp_now(r);
 	if (notify && r->ready)
@@ -28,6 +30,8 @@ void rudp_destroy(struct rudp_flow *f, bool notify)
 			setsockopt(fd, SOL_SOCKET, SO_LINGER, compat_setsockopt_optval(&reset), sizeof(reset));
 		}
 		bufferevent_free(f->tcp);
+	} else if (f->input) {
+		evbuffer_free(f->input);
 	}
 	if (f->timer)
 		event_free(f->timer);
@@ -38,7 +42,7 @@ void rudp_destroy(struct rudp_flow *f, bool notify)
 	free(f);
 }
 
-void rudp_drop_flows(struct rudp_route *r)
+void rudp_drop_flows(struct rudp_session *r)
 {
 	for (int i = 0; i < RUDP_BUCKETS; ++i)
 		while (r->flows[i])
@@ -48,20 +52,30 @@ void rudp_drop_flows(struct rudp_route *r)
 void rudp_progress(struct rudp_flow *f)
 {
 	if (f->ready) {
-		struct timeval tv = { .tv_sec = f->r->route->opts.idle_timeout_sec };
+		struct timeval tv = { .tv_sec = f->r->owner->config->opts.idle_timeout_sec };
 		evtimer_add(f->deadline, &tv);
 	}
 }
 
+static size_t pending_output(const struct rudp_flow *f)
+{
+	return f->tcp ? evbuffer_get_length(bufferevent_get_output(f->tcp)) : 0;
+}
+
 void rudp_finish(struct rudp_flow *f)
 {
-	if (f->connected && f->received_fin && !f->shutdown &&
-	    !evbuffer_get_length(bufferevent_get_output(f->tcp))) {
+	if (f->connected && f->received_fin && !f->shutdown && !pending_output(f)) {
+		if (f->tcp) {
 #ifdef _WIN32
-		shutdown(bufferevent_getfd(f->tcp), SD_SEND);
+			shutdown(bufferevent_getfd(f->tcp), SD_SEND);
 #else
-		shutdown(bufferevent_getfd(f->tcp), SHUT_WR);
+			shutdown(bufferevent_getfd(f->tcp), SHUT_WR);
 #endif
+		} else if (!f->eof) {
+			/* Silent builtins finish only after the client sends FIN. */
+			f->eof = true;
+			rudp_enqueue(f);
+		}
 		f->shutdown = true;
 	}
 	if (f->shutdown && f->sent_fin && f->base == f->next_tx) {
@@ -80,9 +94,9 @@ static void expire(evutil_socket_t fd, short events, void *arg)
 	struct rudp_flow *f = arg;
 	/* A vanished peer cannot answer. Retire a stale cached session
 	 * after setup failure so the next client can negotiate fresh keys. */
-	struct rudp_route *r = f->r;
-	if (!f->ready && !r->server && f->next_tx &&
-	    rudp_now(r) - r->last_rx >= (uint64_t)r->route->opts.connect_timeout_sec * 1000) {
+	struct rudp_session *r = f->r;
+	if (!f->ready && !r->owner->backend_side && !r->owner->reverse && f->next_tx &&
+	    rudp_now(r) - r->last_rx >= (uint64_t)r->owner->config->opts.connect_timeout_sec * 1000) {
 		rudp_disconnect(r);
 		return;
 	}
@@ -92,7 +106,7 @@ static void expire(evutil_socket_t fd, short events, void *arg)
 static int tcp_connected(struct rudp_flow *f)
 {
 	int on = 1;
-	if (f->r->route->opts.keep_alive && setsockopt(bufferevent_getfd(f->tcp),
+	if (f->r->owner->config->opts.keep_alive && setsockopt(bufferevent_getfd(f->tcp),
 	    SOL_SOCKET, SO_KEEPALIVE, compat_setsockopt_optval(&on), sizeof(on)))
 		return -1;
 	f->connected = true;
@@ -148,9 +162,9 @@ static void ack_timeout(evutil_socket_t fd, short events, void *arg)
 	rudp_send_ack(arg);
 }
 
-static struct rudp_flow *create(struct rudp_route *r, uint32_t id, evutil_socket_t fd)
+static struct rudp_flow *create(struct rudp_session *r, uint32_t id, evutil_socket_t fd)
 {
-	struct rudp_flow *f = r->count < RUDP_FLOW_LIMIT ? calloc(1, sizeof(*f)) : NULL;
+	struct rudp_flow *f = r->owner->count < RUDP_FLOW_LIMIT ? calloc(1, sizeof(*f)) : NULL;
 	if (!f) {
 		if (fd != EVUTIL_INVALID_SOCKET)
 			evutil_closesocket(fd);
@@ -161,18 +175,27 @@ static struct rudp_flow *create(struct rudp_route *r, uint32_t id, evutil_socket
 	f->next = r->flows[id % RUDP_BUCKETS];
 	r->flows[id % RUDP_BUCKETS] = f;
 	++r->count;
-	f->tcp = bufferevent_socket_new(r->base, fd, BEV_OPT_CLOSE_ON_FREE);
-	if (!f->tcp && fd != EVUTIL_INVALID_SOCKET)
-		evutil_closesocket(fd);
-	f->timer = evtimer_new(r->base, rudp_retry, f);
-	f->ack_timer = evtimer_new(r->base, ack_timeout, f);
-	f->deadline = evtimer_new(r->base, expire, f);
-	struct timeval tv = { .tv_sec = r->route->opts.connect_timeout_sec };
-	if (!f->tcp || !f->deadline || !f->ack_timer || !f->timer || evtimer_add(f->deadline, &tv))
+	++r->owner->count;
+	if (r->owner->backend_side && r->owner->config->upstream.proto == PROTO_BUILTIN) {
+		f->input = evbuffer_new();
+	} else {
+		f->tcp = bufferevent_socket_new(r->owner->base, fd, BEV_OPT_CLOSE_ON_FREE);
+		if (!f->tcp) {
+			if (fd != EVUTIL_INVALID_SOCKET)
+				evutil_closesocket(fd);
+			goto fail;
+		}
+		f->input = bufferevent_get_input(f->tcp);
+		bufferevent_setwatermark(f->tcp, EV_READ, 1, STREAM_READ_HIGH_WATER);
+		bufferevent_setcb(f->tcp, tcp_read, tcp_write, tcp_event, f);
+	}
+	f->timer = evtimer_new(r->owner->base, rudp_retry, f);
+	f->ack_timer = evtimer_new(r->owner->base, ack_timeout, f);
+	f->deadline = evtimer_new(r->owner->base, expire, f);
+	struct timeval tv = { .tv_sec = r->owner->config->opts.connect_timeout_sec };
+	if (!f->input || !f->deadline || !f->ack_timer || !f->timer || evtimer_add(f->deadline, &tv))
 		goto fail;
-	bufferevent_setwatermark(f->tcp, EV_READ, 1, STREAM_READ_HIGH_WATER);
-	bufferevent_setcb(f->tcp, tcp_read, tcp_write, tcp_event, f);
-	if (!r->server && tcp_connected(f))
+	if (!r->owner->backend_side && tcp_connected(f))
 		goto fail;
 	return f;
 fail:
@@ -184,12 +207,12 @@ fail:
  * A trusted incoming PROXY header must be complete before forwarding. */
 static int open_header(struct rudp_flow *f, unsigned char *msg)
 {
-	const struct route_options *o = &f->r->route->opts;
+	const struct route_options *o = &f->r->owner->config->opts;
 	struct sockaddr_storage src, dst;
 	socklen_t slen = sizeof(src), dlen = sizeof(dst);
 	bool addresses = false;
 	if (o->accept_proxy_v2) {
-		struct evbuffer *in = bufferevent_get_input(f->tcp);
+		struct evbuffer *in = f->input;
 		size_t n = evbuffer_get_length(in), used;
 		if (n > PROXY_V2_MAX_HEADER)
 			n = PROXY_V2_MAX_HEADER;
@@ -222,24 +245,51 @@ static int open_header(struct rudp_flow *f, unsigned char *msg)
 	return 1 + (int)n;
 }
 
-static int connect_backend(struct rudp_flow *f, unsigned char *p, size_t len)
+/* Run once, on the in-order OPEN. The normal send window retains the
+ * response and FIN for retransmission without repeating builtin actions. */
+static int start_builtin(struct rudp_flow *f, const struct sockaddr_storage *peer)
 {
-	const struct route_options *o = &f->r->route->opts;
+	struct x_builtin_response res;
+	if (stream_builtin_response(f->r->owner->config, peer, &res))
+		return -1;
+	switch (res.action) {
+	case X_BUILTIN_ACTION_HTTP_RESP:
+	case X_BUILTIN_ACTION_CLOSE:
+		if (res.data_len && evbuffer_add(f->input, res.data, res.data_len))
+			return -1;
+		f->eof = true;
+		break;
+	case X_BUILTIN_ACTION_DISCARD:
+	case X_BUILTIN_ACTION_HANG:
+		break;
+	default:
+		return -1;
+	}
+	f->connected = f->ready = true;
+	rudp_enqueue(f);
+	return 0;
+}
+
+static int connect_backend(struct rudp_flow *f, const unsigned char *p, size_t len)
+{
+	const struct route_options *o = &f->r->owner->config->opts;
+	struct sockaddr_storage src, dst;
 	if (o->accept_proxy_v2) {
-		struct sockaddr_storage src, dst;
 		socklen_t slen, dlen;
 		size_t used;
 		bool addresses;
 		if (proxy_v2_parse_tcp(p, len, &src, &slen, &dst, &dlen, &used, &addresses) ||
 		    !addresses || used != len || len != (src.ss_family == AF_INET ? 28u : 52u))
 			return -1;
-		if (o->proxy_v2 && bufferevent_write(f->tcp, p, len))
-			return -1;
 	} else if (len) {
 		return -1;
 	}
-	return bufferevent_socket_connect(f->tcp, (struct sockaddr *)&f->r->backend.address,
-		f->r->backend.len);
+	if (!f->tcp)
+		return start_builtin(f, o->accept_proxy_v2 ? &src : &f->r->peer.address);
+	if (o->proxy_v2 && bufferevent_write(f->tcp, p, len))
+		return -1;
+	return bufferevent_socket_connect(f->tcp, (struct sockaddr *)&f->r->owner->backend.address,
+		f->r->owner->backend.len);
 }
 
 /* Sequence zero opens the stream (or confirms the backend connection).
@@ -249,13 +299,13 @@ int rudp_fill(struct rudp_flow *f, unsigned char *p)
 	if (f->sent_fin || !f->connected)
 		return 0;
 	int n = SEG_HEADER;
-	if (!f->next_tx && !f->r->server) {
+	if (!f->next_tx && !f->r->owner->backend_side) {
 		int prefix = open_header(f, p + n);
 		if (prefix <= 0)
 			return prefix;
 		n += prefix;
 	}
-	struct evbuffer *in = bufferevent_get_input(f->tcp);
+	struct evbuffer *in = f->input;
 	int bytes = evbuffer_remove(in, p + n, RUDP_BODY - n);
 	if (bytes < 0)
 		return -1;
@@ -269,11 +319,10 @@ int rudp_fill(struct rudp_flow *f, unsigned char *p)
 	return n + bytes;
 }
 
-/* Advance the receive window only when the local TCP leg has space. */
+/* Builtins consume the stream locally and never buffer request bodies. */
 int rudp_drain(struct rudp_flow *f)
 {
-	struct evbuffer *out = bufferevent_get_output(f->tcp);
-	while (f->next_rx < f->rx_end && evbuffer_get_length(out) < STREAM_READ_HIGH_WATER) {
+	while (f->next_rx < f->rx_end && pending_output(f) < STREAM_READ_HIGH_WATER) {
 		unsigned i = f->next_rx % f->rx.size;
 		struct segment *s = f->rx.slots[i];
 		if (!s)
@@ -283,7 +332,7 @@ int rudp_drain(struct rudp_flow *f)
 		if (f->received_fin || f->next_rx == UINT64_MAX)
 			return -1;
 		if (!f->next_rx) {
-			if (f->r->server) {
+			if (f->r->owner->backend_side) {
 				if (!n || *p >= n || connect_backend(f, p + 1, *p))
 					return -1;
 				n -= 1 + *p;
@@ -292,12 +341,12 @@ int rudp_drain(struct rudp_flow *f)
 				f->ready = true;
 			}
 		}
-		if (n && bufferevent_write(f->tcp, p, n))
+		if (f->tcp && n && bufferevent_write(f->tcp, p, n))
 			return -1;
 		f->received_fin = (s->bytes[12] & SEG_FIN) != 0;
 		free(s);
 		f->rx.slots[i] = NULL;
-		--f->r->buffered;
+		--f->r->owner->buffered;
 		++f->next_rx;
 		rudp_progress(f);
 	}
@@ -310,8 +359,8 @@ static int accept_segment(struct rudp_flow *f, const unsigned char *p, size_t n)
 	if (seq < f->next_rx || seq - f->next_rx >= RUDP_SLOTS)
 		return 0;
 	/* Always allow the missing head through to drain a full queue. */
-	if (f->r->buffered >= RUDP_RX_LIMIT && (seq != f->next_rx ||
-	    evbuffer_get_length(bufferevent_get_output(f->tcp)) >= STREAM_READ_HIGH_WATER))
+	if (f->r->owner->buffered >= RUDP_RX_LIMIT && (seq != f->next_rx ||
+	    pending_output(f) >= STREAM_READ_HIGH_WATER))
 		return 0;
 	if (seq == UINT64_MAX || f->received_fin || (p[12] & ~SEG_FIN) ||
 	    rudp_reserve(&f->rx, f->next_rx, seq))
@@ -325,13 +374,13 @@ static int accept_segment(struct rudp_flow *f, const unsigned char *p, size_t n)
 	s->len = n;
 	memcpy(s->bytes, p, n);
 	f->rx.slots[i] = s;
-	++f->r->buffered;
+	++f->r->owner->buffered;
 	if (seq >= f->rx_end)
 		f->rx_end = seq + 1;
 	return rudp_drain(f);
 }
 
-void rudp_dispatch(struct rudp_route *r, enum packet_kind kind, const unsigned char *p, size_t n)
+void rudp_dispatch(struct rudp_session *r, enum packet_kind kind, const unsigned char *p, size_t n)
 {
 	if ((kind == PK_SEGMENT && n < SEG_HEADER) || (kind == PK_ACK &&
 	    (n < 20 || n > 12 + RUDP_SLOTS / 8 || (n - 12) % 8)) ||
@@ -348,13 +397,13 @@ void rudp_dispatch(struct rudp_route *r, enum packet_kind kind, const unsigned c
 	if (kind == PK_RESET) {
 		if (f)
 			rudp_destroy(f, false);
-		else if (r->server)
+		else if (r->owner->backend_side)
 			rudp_first(&r->streams, id);
 		return;
 	}
 	if (!f && kind == PK_ACK)
 		return;
-	if (!f && kind == PK_SEGMENT && r->server && get64(p + 4) < RUDP_SLOTS &&
+	if (!f && kind == PK_SEGMENT && r->owner->backend_side && get64(p + 4) < RUDP_SLOTS &&
 	    rudp_first(&r->streams, id))
 		f = create(r, id, EVUTIL_INVALID_SOCKET);
 	if (!f) {
@@ -401,14 +450,14 @@ fail:
 	rudp_destroy(f, true);
 }
 
-void rudp_activate(struct rudp_route *r)
+void rudp_activate(struct rudp_session *r)
 {
 	for (int i = 0; i < RUDP_BUCKETS; ++i)
 		for (struct rudp_flow *f = r->flows[i]; f; f = f->next)
 			rudp_enqueue(f);
 }
 
-void rudp_accept_tcp(struct rudp_route *r, evutil_socket_t fd)
+void rudp_open_stream(struct rudp_session *r, evutil_socket_t fd)
 {
 	if (!r->count && r->last_id == UINT32_MAX)
 		rudp_disconnect(r);

@@ -81,11 +81,26 @@ streams over a UDP route between two peers. Omit both key options for
 plaintext on a trusted link. Use `secure` on the dialer and `accept_secure`
 on the listener for authenticated encryption. The modes must match.
 
+### Reverse RUDP for an origin behind NAT
+
+The origin can initiate the encrypted link before any TCP clients arrive.
+Put the first line on the edge and the second on the origin. Replace the
+example edge IP and backend, and install the same private key on both hosts.
+
+```text
+listen tcp 0.0.0.0:443 builtin origin origin=rudp:33000,secure=chacha20-poly1305:/etc/tinyproxy/link.key,proxy_v2,keep_alive
+listen rudp :31380 tcp 10.0.2.14:443 accept_secure=chacha20-poly1305:/etc/tinyproxy/link.key,edge=192.0.2.10:33000,proxy_v2,keep_alive
+```
+
+Allow TCP 443 and UDP 33000 at the edge. Remove `proxy_v2` on both sides
+if the backend expects plain TCP or TLS. See the [loopback demo](examples/reverse-rudp.conf)
+and [registration and failover rules](docs/rudp.md#reverse-rudp).
+
 ## Non-goals
 
 - TLS termination
 - HTTP routing
-- load balancing
+- general-purpose load balancing beyond round-robin origin selection
 - service discovery
 - QUIC awareness (just forward 443 udp)
 - full HAProxy compatibility

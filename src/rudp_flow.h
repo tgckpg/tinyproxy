@@ -29,10 +29,11 @@ static inline struct segment *rudp_at(const struct rudp_ring *ring, uint64_t seq
 int rudp_reserve(struct rudp_ring *ring, uint64_t base, uint64_t seq);
 
 struct rudp_flow {
-	struct rudp_route *r;
+	struct rudp_session *r;
 	struct rudp_flow *next;                 /* id hash chain */
 	struct rudp_flow *before, *after;       /* round-robin send queue */
-	struct bufferevent *tcp;
+	struct bufferevent *tcp;                /* NULL for a local builtin */
+	struct evbuffer *input;                 /* borrowed from tcp, or owned builtin reply */
 	struct event *timer, *deadline, *ack_timer;
 	uint32_t id;
 	bool connected, ready, eof, sent_fin, received_fin, shutdown, queued;

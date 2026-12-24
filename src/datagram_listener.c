@@ -447,7 +447,7 @@ static int bind_udp_datagram_listener(struct datagram_route_ctx *ctx)
 		ctx->listen_fd,
 		(const struct sockaddr *)&listen_addr,
 		listen_addr_len,
-		ctx->route
+		&r->listen, r->opts.bind_wait_sec
 	);
 
 	if (rc < 0) {

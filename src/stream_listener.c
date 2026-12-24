@@ -128,7 +128,7 @@ static int bind_tcp_stream_listener(struct stream_route_ctx *ctx)
 		fd,
 		(struct sockaddr *)&listen_addr,
 		listen_addr_len,
-		r
+		&r->listen, r->opts.bind_wait_sec
 	);
 	if (rc != 0) {
 		int err = -rc;

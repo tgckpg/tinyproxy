@@ -1,8 +1,9 @@
 # tinyproxy reliable UDP link
 
 This experimental transport carries TCP streams between two tinyproxy instances.
-A client still speaks ordinary TCP to A. B opens one TCP connection to the
-configured backend per stream. Only the A–B hop uses UDP. Encryption is optional.
+A client speaks ordinary TCP to A. For each stream B either opens a TCP
+connection to the backend or runs a local builtin. Only the A–B hop uses UDP.
+Direct links can use plaintext. [Reverse links](#reverse-rudp) require authentication.
 HTTP, TLS and server-first protocols can run inside it.
 
 Use this on a test route first. The protocol and congestion controller are new
@@ -91,10 +92,91 @@ listen rudp 0.0.0.0:9443 tcp 127.0.0.1:8080 accept_secure=chacha20-poly1305:/etc
   Add `,proxy_v2` on B as well only if the backend understands PROXY v2.
   A can consume an incoming header with `,accept_proxy_v2` on a trusted listener.
   The peer header has the same protection as the rest of the link.
-- SNI sniffing, broadcast mode, Unix sockets, builtins and raw UDP clients
+- SNI sniffing, broadcast mode, Unix sockets and raw UDP clients
   are outside the scope of these routes. Plain `udp` routes remain separate.
 
+## Reverse RUDP
+
+Use this mode when the origin can reach a public edge but has no fixed
+public IP or inbound port forwarding. Install a build with reverse support
+at both ends. Provision a fresh key as above for this edge route and all
+of its trusted origins. Anyone with this key can register to receive clients.
+The key in the repository is public and only for local testing.
+
+**A, the edge** accepts TCP on 443 and binds a second socket on UDP 33000.
+The registration listener inherits the TCP address, including its IP family.
+A wildcard edge replies from the destination IP of the registration packet.
+
+```text
+listen tcp 0.0.0.0:443 builtin origin origin=rudp:33000,secure=chacha20-poly1305:/etc/tinyproxy/link.key,proxy_v2,keep_alive
+```
+
+**B, the origin** binds local UDP 31380 and registers with the edge at startup.
+Replace 192.0.2.10 with the edge's numeric IP. For IPv6 use matching local
+and remote families, e.g. `listen rudp [::]:31380` and `edge=[2001:db8::10]:33000`.
+The TCP backend can use either address family.
+
+```text
+listen rudp :31380 tcp 10.0.2.14:443 accept_secure=chacha20-poly1305:/etc/tinyproxy/link.key,edge=192.0.2.10:33000,proxy_v2,keep_alive
+```
+
+- Allow inbound TCP 443 and UDP 33000 at the edge. The origin needs outbound
+  UDP to the edge and return traffic. A wildcard origin can register again
+  after a local IP change. A specific bind address must remain assigned.
+- The origin only accepts the configured edge's replies on the bound port.
+  Registration and heartbeats never open a backend connection. The edge
+  opens a stream for each client, including silent clients waiting for a greeting.
+- With `proxy_v2` on both sides, the origin validates and forwards one header
+  to a TCP backend. A builtin uses the client address locally. `edge=` plus `proxy_v2`
+  implies `accept_proxy_v2`. Use only `accept_proxy_v2` on B to strip A's
+  header, or omit all PROXY options on both sides for an ordinary backend.
+  The edge ignores registrations with a mismatched tunnel PROXY mode.
+- Both file and repeated `-L` routes check the extra listener for conflicts
+  with UDP, RUDP and other registrations. TCP and UDP can share a port number.
+  `edge=` identifies a remote destination and reserves no additional port.
+- An edge allows up to 64 origin slots, including pending registrations.
+  Each confirmed source IP and port has its own session. New TCP connections
+  rotate through live sessions. The edge closes new clients immediately when
+  none are registered. Registration tests the tunnel only. It cannot tell
+  whether the TCP backend will accept the next connection.
+- The origin retries registration with backoff from 250 ms to 2 seconds.
+  After confirmation it sends an authenticated heartbeat every 3 seconds.
+  After 9 seconds without fresh authenticated traffic the session expires
+  and the origin registers again. A clean shutdown sends a best-effort close.
+  `keep_alive` affects TCP sockets only. The stream timeouts remain independent.
+- A replacement from the same source must confirm fresh keys before it
+  can displace a session. Losing a session closes its streams. Other origins
+  continue serving their clients. Only new connections can fail over. Replaying
+  a partial request could duplicate a write.
+
+For a loopback test run `bin/tinyproxy -c examples/reverse-rudp.conf` from the
+repository root. Once both endpoints report establishment, `nc 127.0.0.1 8443`
+prints the client's TCP address as received by the demo backend.
+
+## Builtin backends
+
+Direct and reverse RUDP listeners can serve `http_ok`, `client_addr`,
+`log_conn`, `close`, `discard` and `hang` without opening a backend socket.
+`builtin origin` is reserved for the edge's TCP listener. Each builtin runs
+once per stream, after validation of any required PROXY header. With
+`accept_proxy_v2`, `client_addr` and `log_conn` use the original client
+address. Otherwise they see the RUDP peer's IP and UDP port.
+
+For a local HTTP probe, put these two routes in one config. The example key
+is public, so keep both endpoints on loopback.
+
+```text
+listen tcp 127.0.0.1:32443 builtin origin origin=rudp:33000,secure=chacha20-poly1305:examples/example.key,proxy_v2,keep_alive
+listen rudp 127.0.0.1:31380 builtin http_ok accept_secure=chacha20-poly1305:examples/example.key,edge=127.0.0.1:33000,proxy_v2,keep_alive
+```
+
+After registration, `curl -i http://127.0.0.1:32443/` returns HTTP 200 with
+the body `OK`. The response and FIN use the same retransmission and
+acknowledgement path as TCP backend replies.
+
 ## Session and failure behavior
+
+The following cache and handshake rules apply to direct routes.
 
 In plaintext mode A sends a stream opener as soon as a TCP client arrives
 and any required incoming PROXY header is complete. Queued application bytes
@@ -122,8 +204,8 @@ retry operations with side effects still need their own idempotency mechanism.
 All integers use network byte order. Datagram payloads are at most 1200 bytes.
 Both modes share stream framing and loss recovery. Plaintext omits the
 16-byte tag and keeps the same body limit, for a maximum of 1184 bytes.
-The TR1 handshake and segment format are unchanged. Upgrade both endpoints
-to enable the larger window. Existing route options and keys still work.
+The direct TR1 handshake and segment format are unchanged. Upgrade both
+endpoints to enable the larger window. Existing route options and keys still work.
 
 | Packet | Fields in order |
 | --- | --- |
@@ -131,6 +213,8 @@ to enable the larger window. Existing route options and keys still work.
 | Plain traffic | `TR1P`, session ID (8), packet number (8), type and body |
 | Hello | `TR1H`, A random (32 bytes), HMAC-SHA256 (32 bytes) |
 | Challenge | `TR1S`, A random (32), B random (32), HMAC-SHA256 (32) |
+| Reverse hello | `TR1R`, PROXY mode (1), B random (31), HMAC-SHA256 (32) |
+| Reverse challenge | `TR1E`, echoed mode and B random (32), A random (32), HMAC-SHA256 (32) |
 | Protected | `TR1D`, session ID (8), packet number (8), encrypted type and body, tag (16) |
 
 For plaintext, A picks a random nonzero 64-bit session ID. Before receiving
@@ -143,10 +227,22 @@ opener can repeat a request, including a POST, after restart or eviction.
 For encrypted routes, the pre-shared key authenticates every byte before each handshake MAC. Each
 traffic key is HMAC-SHA256 with the same secret over the first 68 challenge
 bytes followed by a single direction byte, 0 for A to B or 1 for B to A.
-The session ID is the first eight bytes of B's random. B keeps one candidate for
-up to five seconds and promotes it only on a valid protected packet. Normally
-the first stream segment serves as confirmation. A can confirm separately
+The session ID is the first eight bytes of the responder's random. On
+direct links B keeps one candidate for up to five seconds and promotes it
+only on a valid protected packet. Normally the first stream segment serves
+as confirmation. A can confirm separately
 while waiting for an incoming PROXY header. There is no forward secrecy.
+
+In reverse mode B sends the hello and A responds. The first byte after
+`TR1R` is 1 if B requires a PROXY header and 0 otherwise. A checks that
+byte against its own `proxy_v2` setting before sending a challenge.
+The distinct handshake prefixes separate registration from direct sessions.
+The direction byte still describes application flow. A holds a candidate
+for up to five seconds and requires an empty protected Confirm before
+assigning clients.
+B repeats Confirm every 500 ms until it receives a protected reply, then
+uses Confirm as its heartbeat. A answers each fresh Confirm with one Confirm.
+Only A answers, so the exchange ends there.
 
 Each direction numbers protected packets from 1. ChaCha20-Poly1305 IETF uses
 four zero bytes followed by the packet number as its nonce. The 20-byte header
@@ -162,13 +258,13 @@ remain visible.
 | 3 Probe | Stream ID (4), requests a fresh ACK after a blocked receive window |
 | 4 Reset | Stream ID (4), abort this stream |
 | 5 Close | Empty, best-effort session shutdown |
-| 6 Confirm | Empty, confirms a pending encrypted handshake |
+| 6 Confirm | Empty, confirms a handshake or probes a reverse registration |
 | 7 Window | Empty, advertises support for 2048 receive slots and extended ACKs |
 
 A assigns increasing nonzero stream IDs. The sequence starts at zero independently
 in each direction. A's segment zero begins with a one-byte length and 0, 28 or
-52 bytes of PROXY information. B validates this before connecting. B's segment
-zero signals a successful connection. Either opener can carry application
+52 bytes of PROXY information. B validates this before connecting or running
+a builtin. B's segment zero signals readiness. Either opener can carry application
 bytes. Flag bit 0 marks the last segment of one direction. The local TCP write
 side closes after the corresponding bytes drain. A bounded history of completed
 streams allows a lost final ACK to be sent again.
@@ -224,6 +320,10 @@ backpressure, server greetings, concurrent streams, restart behavior, invalid
 configurations, PROXY v2, wrong keys and IPv6 when available. Plaintext
 tests also check a cold HTTP request with all replies withheld, packet loss,
 retired sessions, malformed openers and mismatches in both directions.
+
+Reverse tests cover automatic registration, dropped handshake packets,
+multiple origins, stale registrations, NAT remapping, wildcard reply
+addresses, PROXY forwarding, IPv6 and local listener conflicts.
 
 The registry simulator uses two encrypted proxies with PROXY v2, a
 loopback UDP delay relay and an HTTP/1.1 backend. It exercises POST,

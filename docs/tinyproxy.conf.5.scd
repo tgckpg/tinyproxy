@@ -47,6 +47,19 @@ accept_secure=chacha20-poly1305:KEY_FILE
 	with openssl rand -hex 32 and protect the file from other users. Use a
 	separate key per link. The experimental protocol has no forward secrecy.
 
+origin=rudp:PORT
+	With a TCP listener and builtin origin, bind UDP PORT on the same IP
+	for authenticated origin registrations. Requires secure. This socket
+	uses bind_wait and owns the UDP port exclusively.
+
+edge=IP:PORT
+	With a RUDP listener and TCP or builtin upstream, register with this numeric edge
+	address from the local UDP listener. Use brackets for IPv6. Requires
+	accept_secure. Registration retries automatically even without keep_alive.
+	On this route proxy_v2 implies accept_proxy_v2. A TCP backend receives
+	one validated header. Use accept_proxy_v2 alone to strip it. Builtins
+	consume the header locally and use the original client address.
+
 sni_sniff
 	Enable passive SNI sniffing for TLS traffic.
 
@@ -111,7 +124,7 @@ udp [ADDR]:PORT
 
 rudp [ADDR]:PORT
 	Experimental reliable UDP link. Use tcp to rudp on the dialer and
-	rudp to tcp on the listener. Without keys the link is plaintext,
+	rudp to tcp or builtin on the listener. Without keys the link is plaintext,
 	unauthenticated and vulnerable to replay. Use only on trusted paths.
 	To encrypt, set secure on the dialer and accept_secure on the
 	listener with the same dedicated key. Modes must match. Use a
@@ -128,6 +141,14 @@ file /path/to/file
 	File contents in raw bytes
 
 ## Builtin
+
+RUDP listeners can run any of the following builtins except origin.
+Without PROXY v2, client_addr and log_conn see the RUDP peer address.
+
+builtin origin
+	Send each new TCP connection to a registered origin in round-robin
+	order. Requires origin=rudp:PORT and secure. If no origin is available,
+	close the client. A lost connection is never replayed on another origin.
 
 builtin client_addr
 	Returns the observed client address as plain text, then closes.
@@ -148,13 +169,13 @@ builtin close
 	- TCP: Accepts the connection and immediately closes it without reading or writing.
 	- UDP: this is equivalent to discard/drop because UDP has no connection to close.
 
-buitin http_ok
+builtin http_ok
 	Returns "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nOK".
 	Waits for client to close the connection.
 
 	Useful for probing
 
-buitin log_conn
+builtin log_conn
 	Logs the connection.
 
 # EXAMPLES
@@ -169,6 +190,14 @@ Forward HTTPS:
 
 	Trusted load balancer sends proxy v2, upstream also accepts it
 	- listen tcp 127.0.0.1:443 tcp 10.0.1.10:443 accept_proxy_v2,proxy_v2
+
+Reverse RUDP with a private key shared by both hosts:
+
+	Edge server
+	- listen tcp :443 builtin origin origin=rudp:33000,secure=chacha20-poly1305:/etc/tinyproxy/link.key
+
+	Origin server
+	- listen rudp :31380 tcp 10.0.2.14:443 accept_secure=chacha20-poly1305:/etc/tinyproxy/link.key,edge=192.0.2.10:33000
 
 Redirect UDP:
 

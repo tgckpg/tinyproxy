@@ -28,30 +28,24 @@ static void builtin_close_after_write_cb(struct bufferevent *bev, void *arg)
 	}
 }
 
-static const char *stream_client_addr_string(conn_t *conn, char *buf, size_t buf_len)
+static const char *stream_client_addr_string(const struct sockaddr_storage *peer, char *buf, size_t buf_len)
 {
-	struct sockaddr_storage ss;
 	int port = 0;
 
-	if (conn == NULL || conn->client == NULL || buf == NULL || buf_len == 0) {
+	if (peer == NULL || buf == NULL || buf_len == 0) {
 		return NULL;
 	}
 
-	if (conn->peer_addr_len == 0) {
-		return NULL;
-	}
-	ss = conn->peer_addr;
-
-	if (ss.ss_family == AF_INET) {
-		struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+	if (peer->ss_family == AF_INET) {
+		const struct sockaddr_in *sin = (const struct sockaddr_in *)peer;
 
 		if (inet_ntop(AF_INET, &sin->sin_addr, buf, buf_len) == NULL) {
 			return NULL;
 		}
 
 		port = ntohs(sin->sin_port);
-	} else if (ss.ss_family == AF_INET6) {
-		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+	} else if (peer->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)peer;
 
 		if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, buf_len) == NULL) {
 			return NULL;
@@ -67,12 +61,21 @@ static const char *stream_client_addr_string(conn_t *conn, char *buf, size_t buf
 	return buf;
 }
 
+int stream_builtin_response(const struct route *route, const struct sockaddr_storage *peer,
+	struct x_builtin_response *res)
+{
+	char client_addr[128];
+	struct x_builtin_request req = {
+		.builtin = route->upstream.builtin,
+		.client_addr = stream_client_addr_string(peer, client_addr, sizeof(client_addr)),
+	};
+	return x_builtin_handle(&req, res);
+}
+
 int start_stream_builtin(conn_t *conn)
 {
-	struct x_builtin_request req;
 	struct x_builtin_response res;
 	const struct route *r;
-	char client_addr[128];
 	int rc;
 
 	if (conn == NULL || conn->route == NULL) {
@@ -81,12 +84,7 @@ int start_stream_builtin(conn_t *conn)
 
 	r = conn->route;
 
-	memset(&req, 0, sizeof(req));
-
-	req.builtin = r->upstream.builtin;
-	req.client_addr = stream_client_addr_string(conn, client_addr, sizeof(client_addr));
-
-	rc = x_builtin_handle(&req, &res);
+	rc = stream_builtin_response(r, conn->peer_addr_len ? &conn->peer_addr : NULL, &res);
 	if (rc < 0) {
 		free_conn(conn);
 		return rc;

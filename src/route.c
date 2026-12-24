@@ -46,6 +46,14 @@ void route_options_str(const struct route_options *opts, char *buf, size_t bufle
 #define ADD_INT(name, value) \
 	ADD_FMT("%s=%d", name, value)
 
+	if (opts->origin.port)
+		ADD_FMT("origin=rudp:%u", (unsigned)opts->origin.port);
+	if (opts->edge.port) {
+		if (opts->edge.kind == ENDPOINT_INET6)
+			ADD_FMT("edge=[%s]:%u", opts->edge.host, (unsigned)opts->edge.port);
+		else
+			ADD_FMT("edge=%s:%u", opts->edge.host, (unsigned)opts->edge.port);
+	}
 	if (opts->secure.cipher)
 		ADD_FMT("secure=%s", opts->secure.cipher->name);
 	if (opts->accept_secure.cipher)

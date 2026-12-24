@@ -221,6 +221,14 @@ int main(int argc, char **argv)
 				goto out;
 			}
 
+			const struct endpoint *ep;
+			int conflict = find_conflicting_route(routes, route_count, r, &ep);
+			if (conflict >= 0) {
+				LOG_ERROR("conflicting inline routes", "line", _LOGV(r->line_no),
+					"conflicts_with_line", _LOGV(routes[conflict].line_no),
+					"listen", _LOGV_ENDPOINT(ep));
+				goto out;
+			}
 			route_count++;
 		}
 	} else {

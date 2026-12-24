@@ -10,16 +10,35 @@ int validate_route(const struct route *r)
 		return -EINVAL;
 	}
 
-	if (r->listen.proto == PROTO_RUDP || r->upstream.proto == PROTO_RUDP) {
-		const struct route_options *o = &r->opts;
+	const struct route_options *o = &r->opts;
+	bool builtin = r->upstream.proto == PROTO_BUILTIN;
+	bool edge = builtin && r->upstream.builtin == X_BUILTIN_ORIGIN;
+	if (edge != (o->origin.port != 0) || (edge && r->listen.proto != PROTO_TCP)) {
+		LOG_ERROR("origin=rudp:PORT requires a TCP listener and builtin origin",
+			"line", _LOGV(r->line_no));
+		return -EINVAL;
+	}
+	if (o->edge.port && (r->listen.proto != PROTO_RUDP || o->edge.kind != r->listen.kind)) {
+		LOG_ERROR("edge requires a RUDP listener of the same address family",
+			"line", _LOGV(r->line_no));
+		return -EINVAL;
+	}
+
+	if (edge || r->listen.proto == PROTO_RUDP || r->upstream.proto == PROTO_RUDP) {
 		bool server = r->listen.proto == PROTO_RUDP;
-		if ((server ? r->upstream.proto : r->listen.proto) != PROTO_TCP ||
+		bool valid = server ? (r->upstream.proto == PROTO_TCP || builtin) : r->listen.proto == PROTO_TCP;
+		if (!valid ||
 		    o->sni_sniff || o->broadcast_reply ||
 		    (server && o->proxy_v2 && !o->accept_proxy_v2)) {
 			LOG_ERROR("unsupported RUDP route or options", "line", _LOGV(r->line_no));
 			return -EINVAL;
 		}
 		const struct secure_config *key = server ? &o->accept_secure : &o->secure;
+		if ((edge || o->edge.port) && !key->cipher) {
+			LOG_ERROR("reverse RUDP requires authentication", "line", _LOGV(r->line_no),
+				"option", _LOGV(server ? "accept_secure" : "secure"));
+			return -EINVAL;
+		}
 		if ((key->cipher && key->cipher->id != 1) ||
 		    (server ? o->secure.cipher : o->accept_secure.cipher)) {
 			LOG_ERROR("RUDP only permits an optional ChaCha20-Poly1305 key on the UDP leg",

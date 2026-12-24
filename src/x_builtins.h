@@ -12,6 +12,7 @@ enum x_builtin_upstream {
 	X_BUILTIN_HTTP_OK,
 	X_BUILTIN_LOG_CONN,
 	X_BUILTIN_CLOSE,
+	X_BUILTIN_ORIGIN,
 };
 
 enum x_builtin_action {

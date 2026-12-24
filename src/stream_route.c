@@ -18,7 +18,7 @@ int start_stream_route(
 		struct stream_route_ctx *ctx)
 {
 	int rc;
-	char opts[128];
+	char opts[320];
 
 	memset(ctx, 0, sizeof(*ctx));
 
@@ -26,7 +26,7 @@ int start_stream_route(
 	ctx->worker_pool = wpool;
 	ctx->route = r;
 
-	if (r->listen.proto == PROTO_RUDP || r->upstream.proto == PROTO_RUDP) {
+	if (r->listen.proto == PROTO_RUDP || r->upstream.proto == PROTO_RUDP || r->opts.origin.port) {
 		rc = rudp_start(ctx);
 		if (rc != 0)
 			return rc;

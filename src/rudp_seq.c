@@ -45,7 +45,7 @@ void rudp_send_ack(struct rudp_flow *f)
 	rudp_emit(f->r, PK_ACK, ack, 12 + words * 8);
 }
 
-static void wake_pump(struct rudp_route *r)
+static void wake_pump(struct rudp_session *r)
 {
 	if (r->ready && r->head && r->path.flight < r->path.cwnd &&
 	    !evtimer_pending(r->pump, NULL)) {
@@ -56,11 +56,11 @@ static void wake_pump(struct rudp_route *r)
 
 static void push(struct rudp_flow *f)
 {
-	struct rudp_route *r = f->r;
+	struct rudp_session *r = f->r;
 	if (f->queued || !r->ready || !f->connected || f->sent_fin ||
 	    f->next_tx - f->base >= (r->path.wide ? RUDP_SLOTS : RUDP_LEGACY_SLOTS))
 		return;
-	if (f->next_tx && !f->eof && !evbuffer_get_length(bufferevent_get_input(f->tcp)))
+	if (f->next_tx && !f->eof && !evbuffer_get_length(f->input))
 		return;
 	f->queued = true;
 	f->before = r->tail;
@@ -103,7 +103,7 @@ void rudp_unlink(struct rudp_flow *f)
 	}
 	for (unsigned i = 0; i < f->rx.size; ++i) {
 		if (f->rx.slots[i])
-			--f->r->buffered;
+			--f->r->owner->buffered;
 		free(f->rx.slots[i]);
 	}
 	free(f->tx.slots);
@@ -318,7 +318,7 @@ void rudp_pump(evutil_socket_t fd, short events, void *arg)
 {
 	(void)fd;
 	(void)events;
-	struct rudp_route *r = arg;
+	struct rudp_session *r = arg;
 	struct rudp_path *p = &r->path;
 	uint64_t now = rudp_now(r);
 	while (r->ready && r->head && p->flight < p->cwnd) {

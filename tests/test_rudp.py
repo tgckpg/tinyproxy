@@ -71,15 +71,15 @@ class RUDPTestCase(unittest.IsolatedAsyncioTestCase):
 		return route if key is None else route + f" accept_secure=chacha20-poly1305:{self.root}/{key}"
 
 	@asynccontextmanager
-	async def proxy(self, route):
+	async def proxy(self, route, *, config=False, ready=b"route started"):
 		with tempfile.TemporaryFile() as log:
-			process = await asyncio.create_subprocess_exec(BIN, "-L", route, stderr=log)
+			process = await asyncio.create_subprocess_exec(BIN, "-c" if config else "-L", route, stderr=log)
 			try:
 				for _ in range(200):
-					if process.returncode is not None or b"route started" in os.pread(log.fileno(), 8192, 0):
+					if process.returncode is not None or ready in os.pread(log.fileno(), 8192, 0):
 						break
 					await asyncio.sleep(0.01)
-				self.assertIn(b"route started", os.pread(log.fileno(), 8192, 0))
+				self.assertIn(ready, os.pread(log.fileno(), 8192, 0))
 				yield log
 			finally:
 				if process.returncode is None:
@@ -92,6 +92,23 @@ class RUDPTestCase(unittest.IsolatedAsyncioTestCase):
 					raise
 				log.seek(0)
 				self.assertEqual(process.returncode, 0, log.read())
+
+	async def expect_closed(self):
+		# A fast rejection can reset the socket while open_connection()
+		# is setting TCP_NODELAY. Use the socket directly for this probe.
+		loop = asyncio.get_running_loop()
+
+		async def probe():
+			with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+				sock.setblocking(False)
+				await loop.sock_connect(sock, (HOST, FRONT))
+				await loop.sock_sendall(sock, b"request")
+				self.assertEqual(await loop.sock_recv(sock, 1), b"")
+
+		try:
+			await asyncio.wait_for(probe(), 4)
+		except (ConnectionResetError, BrokenPipeError):
+			pass
 
 	async def exchange(self, data, port=FRONT):
 		reader, writer = await asyncio.open_connection(HOST, port)
@@ -123,6 +140,20 @@ class RUDPTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ReliableUDP(RUDPTestCase):
+	async def test_direct_builtin(self):
+		for key in ("link", None):
+			listener = self.listener(key).replace(f"tcp {HOST}:{BACK}", "builtin client_addr")
+			sep = "," if key else " "
+			async with self.proxy(listener + sep + "accept_proxy_v2"), self.proxy(
+				self.dialer(key=key) + sep + "proxy_v2"
+			):
+				reader, writer = await asyncio.open_connection(HOST, FRONT)
+				try:
+					port = writer.get_extra_info("sockname")[1]
+					self.assertEqual(await asyncio.wait_for(reader.read(), 3), f"{HOST}:{port}\n".encode())
+				finally:
+					writer.close()
+
 	async def test_loss_multiplex_and_half_close(self):
 		await self.check_loss("link")
 
@@ -245,23 +276,6 @@ class ReliableUDP(RUDPTestCase):
 				self.assertTrue(got == h + body, len(got))
 			finally:
 				writer.close()
-
-	async def expect_closed(self):
-		# A fast rejection can reset the socket while open_connection()
-		# is setting TCP_NODELAY. Use the socket directly for this probe.
-		loop = asyncio.get_running_loop()
-
-		async def probe():
-			with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-				sock.setblocking(False)
-				await loop.sock_connect(sock, (HOST, FRONT))
-				await loop.sock_sendall(sock, b"request")
-				self.assertEqual(await loop.sock_recv(sock, 1), b"")
-
-		try:
-			await asyncio.wait_for(probe(), 4)
-		except (ConnectionResetError, BrokenPipeError):
-			pass
 
 	async def test_reject_wrong_identity_and_mode(self):
 		connected = asyncio.Event()

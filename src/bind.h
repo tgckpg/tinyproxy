@@ -9,6 +9,6 @@ int bind_with_wait(
 	evutil_socket_t fd,
 	const struct sockaddr *addr,
 	socklen_t addr_len,
-	const struct route *r);
+	const struct endpoint *listen_ep, int wait_sec);
 
 #endif
